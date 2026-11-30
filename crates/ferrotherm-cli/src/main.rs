@@ -216,6 +216,9 @@ enum Cmd {
         /// Largest volume change per part, percent
         #[arg(long, default_value_t = 5.0)]
         max_change: f64,
+        /// Without --part: only parts whose largest side is at least this, mm
+        #[arg(long, default_value_t = 0.0)]
+        min_size: f64,
     },
     /// Simplify a STEP model before import (OpenCascade defeaturing): close
     /// holes, remove bosses, fillets and chamfers, drop small parts, box
@@ -950,6 +953,7 @@ fn main() -> Result<()> {
             part,
             boxes,
             max_change,
+            min_size,
         } => {
             use ferrotherm_io::fasteners;
             let mut text = std::fs::read_to_string(&input)
@@ -984,10 +988,16 @@ fn main() -> Result<()> {
                 }
             };
             if holes.is_some() || bosses.is_some() || fillets.is_some() || chamfers.is_some() {
-                let ids = if part.is_empty() {
-                    Vec::new()
-                } else {
+                let ids: Vec<u64> = if !part.is_empty() {
                     pick(&part)
+                } else if min_size > 0.0 {
+                    sc.all_parts
+                        .iter()
+                        .filter(|p| !p.assembly && p.size_mm.is_some_and(|s| s[2] >= min_size))
+                        .map(|p| p.id)
+                        .collect()
+                } else {
+                    Vec::new()
                 };
                 let opts = ferrotherm_io::defeature::DefeatureOptions {
                     hole_max_diameter_mm: holes,

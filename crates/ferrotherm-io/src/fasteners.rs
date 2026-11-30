@@ -104,6 +104,8 @@ pub struct PartInfo {
     pub parent: String,
     /// Local bounding box, sorted extents, mm.
     pub size_mm: Option<[f64; 3]>,
+    /// A printed circuit board (never changed by the geometry operations).
+    pub pcb: bool,
 }
 
 /// Score from which a part is selected by default.
@@ -817,6 +819,7 @@ pub fn scan(text: &str) -> Result<Scan, String> {
                     .map(|x| x.0.clone())
                     .unwrap_or_default(),
                 size_mm: geo.map(|g| g.0),
+                pcb: !is_asm && is_pcb(&disp, geo.map(|g| g.0)),
             });
         }
         if is_asm {
@@ -1636,6 +1639,69 @@ pub struct Filled {
     pub note: String,
 }
 
+/// A printed circuit board: named like one (PCB, PWB, board, scheda…) and
+/// shaped like one (a plate at most 3.5 mm thick and thin for its size; a
+/// cover called "…_SCHEDA_APU" is not a board). Boards are never changed by
+/// hole closing, simplification or boxing: FerroTherm models them from
+/// their stack-up, and their geometry must stay as designed.
+pub fn is_pcb(name: &str, size_mm: Option<[f64; 3]>) -> bool {
+    is_pcb_name(name) && size_mm.is_none_or(|[a, b, _]| a <= 3.5 && a <= 0.1 * b)
+}
+
+/// Named like a printed circuit board.
+pub fn is_pcb_name(name: &str) -> bool {
+    words(name).iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "PCB"
+                | "PCBA"
+                | "PWB"
+                | "PBA"
+                | "BOARD"
+                | "SCHEDA"
+                | "SCHEDE"
+                | "CIRCUITO"
+                | "LEITERPLATTE"
+                | "PLATINE"
+        ) || w.ends_with("PCB")
+    })
+}
+
+/// Names of the boards of the file.
+#[cfg(feature = "occt")]
+fn pcb_names(e: &HashMap<u64, Entity>, st: &Structure, unit: f64) -> HashSet<String> {
+    st.names
+        .iter()
+        .filter(|(_, (n, _))| is_pcb_name(n))
+        .filter(|(id, (n, _))| {
+            is_pcb(
+                n,
+                st.reps
+                    .get(id)
+                    .and_then(|r| part_size(e, r, unit))
+                    .map(|g| g.0),
+            )
+        })
+        .map(|(_, (n, _))| n.clone())
+        .collect()
+}
+
+/// Drop new solids of PCBs (kept as they are) and note it in the report.
+#[cfg(feature = "occt")]
+fn protect_pcbs(
+    pcbs: &HashSet<String>,
+    solids: &mut HashMap<String, String>,
+    rep: &mut [crate::holefill::HoleFill],
+) {
+    for r in rep.iter_mut() {
+        if pcbs.contains(&r.part) && solids.remove(&r.part).is_some() {
+            r.holes = 0;
+            r.volume_added_mm3 = 0.0;
+            r.note = "PCB: kept as it is".into();
+        }
+    }
+}
+
 /// Splice new solids (by part name) into the file; parts in `exclude` are
 /// skipped. Each report entry whose solid could not be spliced is marked.
 #[cfg(feature = "occt")]
@@ -1697,11 +1763,12 @@ pub fn remove_and_fill(
         .iter()
         .filter_map(|id| st.names.get(id).map(|x| x.0.clone()))
         .collect();
-    let (solids, rep) = if names.is_empty() {
+    let (mut solids, mut rep) = if names.is_empty() {
         (HashMap::new(), Vec::new())
     } else {
         crate::holefill::fill_holes(text, &names, unit, max_hole_mm)?
     };
+    protect_pcbs(&pcb_names(&e, &st, unit), &mut solids, &mut rep);
     let (out, removal) = remove(text, part_ids)?;
     let (out, filled) = apply_solids(out, &st, part_ids, &solids, rep);
     Ok((out, removal, filled))
@@ -1719,12 +1786,25 @@ pub fn simplify_parts(
     let e = parse_part21(text)?;
     let st = structure(&e);
     let unit = length_unit_mm(&e);
-    let names: HashSet<String> = parts
+    // all parts when none are given; never the boards
+    let ids: Vec<u64> = if parts.is_empty() {
+        st.pds
+            .iter()
+            .copied()
+            .filter(|p| !st.children.get(p).is_some_and(|k| !k.is_empty()))
+            .collect()
+    } else {
+        parts.to_vec()
+    };
+    let names: HashSet<String> = ids
         .iter()
         .filter_map(|id| st.names.get(id).map(|x| x.0.clone()))
         .collect();
-    let only = (!parts.is_empty()).then_some(&names);
-    let (solids, rep) = crate::holefill::simplify(text, only, unit, opts, max_volume_change)?;
+    let pcbs = pcb_names(&e, &st, unit);
+    let names: HashSet<String> = names.difference(&pcbs).cloned().collect();
+    let (mut solids, mut rep) =
+        crate::holefill::simplify(text, Some(&names), unit, opts, max_volume_change)?;
+    protect_pcbs(&pcbs, &mut solids, &mut rep);
     Ok(apply_solids(text.to_string(), &st, &[], &solids, rep))
 }
 
@@ -1738,7 +1818,8 @@ pub fn parts_to_boxes(text: &str, parts: &[u64]) -> Result<(String, Vec<Filled>)
         .iter()
         .filter_map(|id| st.names.get(id).map(|x| x.0.clone()))
         .collect();
-    let (solids, rep) = crate::holefill::to_boxes(text, &names, unit)?;
+    let (mut solids, mut rep) = crate::holefill::to_boxes(text, &names, unit)?;
+    protect_pcbs(&pcb_names(&e, &st, unit), &mut solids, &mut rep);
     Ok(apply_solids(text.to_string(), &st, &[], &solids, rep))
 }
 
@@ -1766,6 +1847,22 @@ mod tests {
         assert_eq!(family("2146-0514_ROSETTA"), Some("2146"));
         assert_eq!(family("214604502"), Some("2146"));
         assert_eq!(family("21x"), None);
+        for p in [
+            "SCHEDA_LOGICA",
+            "POWER_BOARD_PCB",
+            "CONNECTOR_BOARD_PCB",
+            "MainPCB",
+            "pwb-01",
+        ] {
+            assert!(is_pcb_name(p), "{p}");
+        }
+        assert!(!is_pcb_name("GCU_BOX") && !is_pcb_name("TAPP_X4"));
+        assert!(is_pcb("SCHEDA_LOGICA", Some([1.6, 65.0, 135.0])));
+        // a cover named after the board it closes is not a board
+        assert!(!is_pcb(
+            "COPERCHIO_GCU_BOX_SCHEDA_APU",
+            Some([14.0, 84.0, 160.0])
+        ));
         assert_eq!(c("VITE TCEI M3X8 UNI 5931"), Some((Kind::Screw, true)));
         assert_eq!(c("ISO 4762 M4 x 12"), Some((Kind::Screw, true)));
         assert_eq!(c("DIN912-M3x10"), Some((Kind::Screw, true)));

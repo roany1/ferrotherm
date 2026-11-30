@@ -382,11 +382,19 @@ foro esportato come superficie B-spline non viene riconosciuto.
   - *Remove*: toglie i pezzi selezionati e, se spuntato, chiude i fori delle
     minuterie tolte (vedi sotto);
   - *Simplify for thermal analysis*: chiude i fori fino a Ø …, toglie
-    borchie/perni, raccordi fino a R … e smussi fino a …, su tutti i pezzi o
-    solo sui selezionati; ogni pezzo mantiene contorno e materiale e il suo
-    volume non può cambiare più della percentuale indicata (5 % di default);
+    borchie/perni, raccordi fino a R … e smussi fino a …, sui pezzi più
+    grandi di … mm (20 mm di default: componenti e pin non contano per
+    l'involucro e rallentano molto) o solo sui selezionati; ogni pezzo
+    mantiene contorno e materiale e il suo volume non può cambiare più della
+    percentuale indicata (5 % di default);
   - *Replace selected by their box*: un connettore, un relè o una bobina
     diventa un blocco pieno delle stesse dimensioni.
+
+**Le PCB non vengono mai modificate** (né chiusura fori, né
+semplificazione, né blocchi): sono riconosciute dal nome (PCB, PWB, board,
+scheda…) insieme alla forma (lastra di al massimo 3,5 mm), così un coperchio
+chiamato "…_SCHEDA_APU" resta modificabile. Nell'elenco compaiono come
+"(PCB, kept)".
 
 Ogni operazione si può annullare (*Undo* / *Redo*, fino a 10 passi). *Save
 STEP…* scrive un **nuovo** file (l'originale non viene mai toccato) e, se

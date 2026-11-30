@@ -117,6 +117,8 @@ pub struct StepEditor {
     s_fillet: (bool, f64),
     s_chamfer: (bool, f64),
     s_selected_only: bool,
+    /// With "all parts": skip parts whose largest side is below this.
+    s_min_size: f64,
     s_max_dv: f64,
     import_after_save: bool,
 }
@@ -220,6 +222,7 @@ impl StepEditor {
             s_fillet: (true, 1.0),
             s_chamfer: (true, 1.0),
             s_selected_only: false,
+            s_min_size: 20.0,
             s_max_dv: 5.0,
             import_after_save: true,
         };
@@ -574,6 +577,8 @@ impl StepEditor {
                             let sel = self.selected.contains(&p.id);
                             let label = if p.assembly {
                                 format!("{} (assembly)", p.name)
+                            } else if p.pcb {
+                                format!("{} (PCB, kept)", p.name)
                             } else {
                                 p.name.clone()
                             };
@@ -791,9 +796,24 @@ impl StepEditor {
             );
         });
         ui.horizontal(|ui| {
-            ui.radio_value(&mut self.s_selected_only, false, "all parts");
-            ui.radio_value(&mut self.s_selected_only, true, format!("{n} selected"));
+            ui.radio_value(&mut self.s_selected_only, false, "parts larger than");
+            ui.add_enabled(
+                !self.s_selected_only,
+                egui::DragValue::new(&mut self.s_min_size)
+                    .range(0.0..=1000.0)
+                    .speed(0.5)
+                    .suffix(" mm"),
+            )
+            .on_hover_text(
+                "Small parts (component bodies, pins) do not matter for the enclosure \
+                 and make a full pass slow; 0 = every part",
+            );
         });
+        ui.radio_value(
+            &mut self.s_selected_only,
+            true,
+            format!("the {n} selected parts"),
+        );
         let any_feat = self.s_hole.0 || self.s_boss.0 || self.s_fillet.0 || self.s_chamfer.0;
         let scope_ok = !self.s_selected_only || n > 0;
         if ui
@@ -810,9 +830,26 @@ impl StepEditor {
             };
             let ids: Vec<u64> = if self.s_selected_only {
                 self.selected.iter().copied().collect()
+            } else if self.s_min_size > 0.0 {
+                let lim = self.s_min_size;
+                self.cur
+                    .as_ref()
+                    .map(|c| {
+                        c.scan
+                            .all_parts
+                            .iter()
+                            .filter(|p| !p.assembly && p.size_mm.is_some_and(|s| s[2] >= lim))
+                            .map(|p| p.id)
+                            .collect()
+                    })
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
+            if ids.is_empty() && (self.s_selected_only || self.s_min_size > 0.0) {
+                self.status = Some((false, "No part in the chosen scope.".into()));
+                return;
+            }
             self.start(
                 Op::Simplify {
                     ids,
