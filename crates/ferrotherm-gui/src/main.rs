@@ -8,13 +8,13 @@
 
 mod app;
 mod colormap;
-mod fasteners_ui;
 mod flow_ui;
 mod import_ui;
 mod inspector;
 mod objects;
 mod raster;
 mod results;
+mod step_editor;
 mod view3d;
 
 use eframe::egui;

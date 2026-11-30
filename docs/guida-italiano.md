@@ -364,14 +364,43 @@ ferrotherm defeature chassis.step semplice.step --holes 8 --fillets 3 --chamfers
 Vengono riconosciute le facce analitiche (cilindri, coni, tori, piani): un
 foro esportato come superficie B-spline non viene riconosciuto.
 
-### 6.2 Togliere viti, rondelle, dadi e pezzi inutili (stesso file STEP)
+### 6.2 Editor STEP: preparare l'assieme per l'analisi termica
 
-*File → Clean STEP (fasteners, parts, holes)…* apre un file STEP, riconosce le
-minuterie (viti, rondelle, dadi, rivetti, spine, inserti, distanziali) e
-mostra l'elenco: tipo, confidenza, numero di istanze, dimensioni, nome e
-motivo. Le voci spuntate vengono tolte; *Save STEP without the selected
-parts…* scrive un **nuovo** file (l'originale non viene toccato) e, se
-spuntato, lo apre subito nella finestra di import.
+*File → STEP editor…* apre un file STEP in una finestra con tre parti:
+
+- **a sinistra** l'elenco dei pezzi (*Parts*: tutti i pezzi e i
+  sottoassiemi, con la spunta per mostrarli o nasconderli) e delle minuterie
+  riconosciute (*Fasteners*: confidenza, tipo, motivo);
+- **al centro** l'assieme in 3D (trascina per ruotare, tasto destro per
+  spostare, rotella per lo zoom). Un clic su un pezzo lo seleziona, Ctrl+clic
+  lo aggiunge alla selezione; i pezzi selezionati sono arancioni, le
+  minuterie proposte blu;
+- **a destra** le operazioni:
+  - *Selection*: minuterie proposte o tutte, pezzi più piccoli di … mm,
+    inverti, azzera; nascondi i selezionati, mostra solo i selezionati,
+    mostra tutto;
+  - *Remove*: toglie i pezzi selezionati e, se spuntato, chiude i fori delle
+    minuterie tolte (vedi sotto);
+  - *Simplify for thermal analysis*: chiude i fori fino a Ø …, toglie
+    borchie/perni, raccordi fino a R … e smussi fino a …, su tutti i pezzi o
+    solo sui selezionati; ogni pezzo mantiene contorno e materiale e il suo
+    volume non può cambiare più della percentuale indicata (5 % di default);
+  - *Replace selected by their box*: un connettore, un relè o una bobina
+    diventa un blocco pieno delle stesse dimensioni.
+
+Ogni operazione si può annullare (*Undo* / *Redo*, fino a 10 passi). *Save
+STEP…* scrive un **nuovo** file (l'originale non viene mai toccato) e, se
+spuntato *then import into the thermal model*, lo apre subito nella
+finestra di import. Il file salvato è lo stesso STEP di partenza: cambiano
+solo i pezzi tolti e i solidi semplificati; intestazione, unità, nomi,
+colori, PCB, componenti e posizioni restano identici.
+
+Su assiemi grandi la semplificazione di tutti i pezzi richiede alcuni
+minuti (sul GCU di prova, 305 pezzi, vedi le note di verifica): conviene
+semplificare prima solo i pezzi che contano termicamente (scatola, coperchio,
+dissipatori) selezionandoli e scegliendo *selected*.
+
+#### Minuterie e pezzi inutili
 
 Il riconoscimento è un classificatore a regole, non un modello addestrato:
 
@@ -401,11 +430,10 @@ identici byte per byte; un sottoassieme rimasto vuoto viene tolto anche lui.
 Prima di scrivere viene controllato che non resti nessun riferimento
 mancante.
 
-**Altri pezzi inutili.** La scheda *All parts* elenca tutti i pezzi e i
-sottoassiemi (nome, assieme che lo usa, istanze, dimensioni), con il filtro
-per nome e il pulsante *Select parts smaller than … mm*. Si spunta qualsiasi
-pezzo: etichette, cavi, connettori, viti con nomi strani. Togliendo un
-sottoassieme se ne vanno anche i pezzi usati solo lì dentro.
+**Altri pezzi inutili.** Nella scheda *Parts* (o cliccando in 3D) si
+seleziona qualsiasi pezzo: etichette, cavi, connettori, viti con nomi strani;
+*Smaller than … mm* seleziona tutti i pezzi sotto quella dimensione. Togliendo
+un sottoassieme se ne vanno anche i pezzi usati solo lì dentro.
 
 **Chiudere i fori.** Con *Close the holes of the removed fasteners*
 (attivo di default, fino a Ø 12 mm) i fori in cui passavano le viti, le
@@ -429,6 +457,8 @@ ferrotherm fasteners assieme.stp                    # solo l'elenco
 ferrotherm fasteners assieme.stp -o pulito.stp      # toglie quelli proposti
 ferrotherm fasteners assieme.stp -o pulito.stp --possible --keep 2146-0601
 ferrotherm fasteners assieme.stp -o pulito.stp --fill-holes --remove ETICHETTA
+ferrotherm step-simplify pulito.stp -o termico.stp --holes 3 --fillets 1 --chamfers 1 --part GCU_BOX
+ferrotherm step-simplify termico.stp -o termico2.stp --box CONNETTORE
 ```
 
 `--possible` toglie anche quelli proposti solo dalla forma, `--standoffs`

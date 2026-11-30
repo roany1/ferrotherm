@@ -655,6 +655,110 @@ impl Viewport {
         }
     }
 
+    /// Render triangles of several bodies with a depth buffer and show the
+    /// image. `body[i]` is the body of triangle i; `color(body)` gives its
+    /// colour or None to hide it. Picking (`pick_opaque`) returns the body.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_tris(
+        &mut self,
+        ui: &egui::Ui,
+        frame: &Frame,
+        tris: &[[V3; 3]],
+        body: &[u32],
+        color: &dyn Fn(u32) -> Option<Color32>,
+        scene_hash: u64,
+        bg: Color32,
+    ) {
+        let ppp = ui.ctx().pixels_per_point();
+        let w = (frame.rect.width() * ppp).round().max(1.0) as usize;
+        let h = (frame.rect.height() * ppp).round().max(1.0) as usize;
+        let moving = self
+            .last_motion
+            .map(|t| t.elapsed() < Duration::from_millis(180))
+            .unwrap_or(false);
+        let ss = if moving || w * h > 2_000_000 { 1 } else { 2 };
+        if moving {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        scene_hash.hash(&mut hs);
+        for v in [
+            self.cam.target[0],
+            self.cam.target[1],
+            self.cam.target[2],
+            self.cam.yaw,
+            self.cam.pitch,
+            self.cam.scale,
+            ppp,
+        ] {
+            v.to_bits().hash(&mut hs);
+        }
+        (w, h, ss, bg.to_array()).hash(&mut hs);
+        let key = hs.finish();
+        if key != self.raster_key || self.tex.is_none() {
+            self.raster_key = key;
+            self.ppp = ppp;
+            let b = self.cam.basis();
+            let s = self.cam.scale * ppp * ss as f32;
+            let (cx, cy) = ((w * ss) as f32 / 2.0, (h * ss) as f32 / 2.0);
+            self.raster.clear(w * ss, h * ss, ss, bg);
+            let mut cache: Option<(u32, Option<Color32>)> = None;
+            for (t, &bi) in tris.iter().zip(body) {
+                let col = match cache {
+                    Some((c, v)) if c == bi => v,
+                    _ => {
+                        let v = color(bi);
+                        cache = Some((bi, v));
+                        v
+                    }
+                };
+                let Some(col) = col else { continue };
+                let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+                let nl = dot(n, n).sqrt();
+                let lit = if nl > 0.0 {
+                    (dot(n, b.fwd) / nl).abs()
+                } else {
+                    1.0
+                };
+                let f = 0.35 + 0.65 * lit;
+                let c = Color32::from_rgb(
+                    (col.r() as f32 * f) as u8,
+                    (col.g() as f32 * f) as u8,
+                    (col.b() as f32 * f) as u8,
+                );
+                let p = t.map(|v| {
+                    let d = sub(v, self.cam.target);
+                    [
+                        cx + dot(d, b.right) * s,
+                        cy - dot(d, b.up) * s,
+                        dot(d, b.fwd),
+                    ]
+                });
+                self.raster.draw_tri(p[0], p[1], p[2], c, bi + 1, bi + 1);
+            }
+            self.raster.outlines(0.55, ss);
+            let img = self.raster.image();
+            match &mut self.tex {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.tex = Some(ui.ctx().load_texture(
+                        "ferrotherm-step-view",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ))
+                }
+            }
+        }
+        if let Some(t) = &self.tex {
+            ui.painter_at(frame.rect).image(
+                t.id(),
+                frame.rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+
     /// Opaque face (quad index) under `pos`, from the last raster.
     pub fn pick_opaque(&self, rect: Rect, pos: Pos2) -> Option<usize> {
         let o = (pos - rect.min) * self.ppp;

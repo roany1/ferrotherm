@@ -188,6 +188,35 @@ enum Cmd {
         #[arg(long)]
         report: Option<PathBuf>,
     },
+    /// Remove small features (holes, bosses, fillets, chamfers) from the
+    /// parts of a STEP assembly, or replace parts by their bounding box,
+    /// writing the same file with only those solids changed.
+    StepSimplify {
+        input: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Close holes up to this diameter, mm
+        #[arg(long)]
+        holes: Option<f64>,
+        /// Remove bosses / pins up to this diameter, mm
+        #[arg(long)]
+        bosses: Option<f64>,
+        /// Remove fillets up to this radius, mm
+        #[arg(long)]
+        fillets: Option<f64>,
+        /// Remove chamfers up to this width, mm
+        #[arg(long)]
+        chamfers: Option<f64>,
+        /// Only parts whose name contains this text (repeatable; default all)
+        #[arg(long)]
+        part: Vec<String>,
+        /// Replace parts whose name contains this text by their box (repeatable)
+        #[arg(long = "box")]
+        boxes: Vec<String>,
+        /// Largest volume change per part, percent
+        #[arg(long, default_value_t = 5.0)]
+        max_change: f64,
+    },
     /// Simplify a STEP model before import (OpenCascade defeaturing): close
     /// holes, remove bosses, fillets and chamfers, drop small parts, box
     /// nearly box-shaped parts. Writes a new STEP file.
@@ -910,6 +939,82 @@ fn main() -> Result<()> {
                     rep.bytes_after
                 );
             }
+        }
+        Cmd::StepSimplify {
+            input,
+            out,
+            holes,
+            bosses,
+            fillets,
+            chamfers,
+            part,
+            boxes,
+            max_change,
+        } => {
+            use ferrotherm_io::fasteners;
+            let mut text = std::fs::read_to_string(&input)
+                .with_context(|| format!("reading {}", input.display()))?;
+            let sc = fasteners::scan(&text).map_err(anyhow::Error::msg)?;
+            let pick = |pats: &[String]| -> Vec<u64> {
+                sc.all_parts
+                    .iter()
+                    .filter(|p| !p.assembly)
+                    .filter(|p| {
+                        pats.iter()
+                            .any(|t| p.name.to_lowercase().contains(&t.to_lowercase()))
+                    })
+                    .map(|p| p.id)
+                    .collect()
+            };
+            let t0 = std::time::Instant::now();
+            let print = |rep: &[fasteners::Filled]| {
+                for f in rep {
+                    println!(
+                        "  {}: {} done, {} left, {:+.1} mm³{}",
+                        f.part,
+                        f.holes,
+                        f.skipped,
+                        f.volume_added_mm3,
+                        if f.note.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", f.note)
+                        }
+                    );
+                }
+            };
+            if holes.is_some() || bosses.is_some() || fillets.is_some() || chamfers.is_some() {
+                let ids = if part.is_empty() {
+                    Vec::new()
+                } else {
+                    pick(&part)
+                };
+                let opts = ferrotherm_io::defeature::DefeatureOptions {
+                    hole_max_diameter_mm: holes,
+                    boss_max_diameter_mm: bosses,
+                    fillet_max_radius_mm: fillets,
+                    chamfer_max_width_mm: chamfers,
+                    small_part_max_volume_mm3: None,
+                    box_fill_ratio: None,
+                    unify: true,
+                };
+                let (t, rep) = fasteners::simplify_parts(&text, &ids, &opts, max_change / 100.0)
+                    .map_err(anyhow::Error::msg)?;
+                print(&rep);
+                text = t;
+            }
+            if !boxes.is_empty() {
+                let (t, rep) =
+                    fasteners::parts_to_boxes(&text, &pick(&boxes)).map_err(anyhow::Error::msg)?;
+                print(&rep);
+                text = t;
+            }
+            std::fs::write(&out, &text)?;
+            println!(
+                "wrote {} ({:.1} s)",
+                out.display(),
+                t0.elapsed().as_secs_f64()
+            );
         }
         Cmd::Defeature {
             input,

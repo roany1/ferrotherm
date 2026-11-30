@@ -270,7 +270,7 @@ pub struct FerroApp {
     objects: ObjectPanel,
     handles: manip::DrawnHandles,
     handle_drag: Option<manip::HandleDrag>,
-    fasteners: Option<crate::fasteners_ui::FastenerTool>,
+    step_editor: Option<crate::step_editor::StepEditor>,
 }
 
 /// Axis-aligned box (min, max) in mm.
@@ -342,7 +342,7 @@ impl FerroApp {
             objects: ObjectPanel::default(),
             handles: Vec::new(),
             handle_drag: None,
-            fasteners: None,
+            step_editor: None,
         }
     }
 
@@ -1317,10 +1317,10 @@ impl FerroApp {
                     self.import_file(&ctx, true);
                 }
                 if ui
-                    .button("Clean STEP (fasteners, parts, holes)…")
+                    .button("STEP editor…")
                     .on_hover_text(
-                        "Find screws, washers, nuts… in a STEP assembly and save the same \
-                         file without them",
+                        "Prepare a CAD assembly for thermal analysis: remove screws, washers and \
+                         other parts, close their holes, remove small features, save the same STEP",
                     )
                     .clicked()
                 {
@@ -1329,7 +1329,7 @@ impl FerroApp {
                         .set_directory(dir_of(&self.path))
                         .pick_file()
                     {
-                        self.fasteners = Some(crate::fasteners_ui::FastenerTool::open(p, &ctx));
+                        self.step_editor = Some(crate::step_editor::StepEditor::open(p, &ctx));
                     }
                 }
                 ui.menu_button("Export geometry", |ui| {
@@ -3159,10 +3159,10 @@ impl FerroApp {
     // ------------------------------------------------------------ UI: windows
 
     fn windows(&mut self, ctx: &egui::Context) {
-        if let Some(t) = &mut self.fasteners {
+        if let Some(t) = &mut self.step_editor {
             match t.show(ctx) {
-                Some(crate::fasteners_ui::Action::Close) => self.fasteners = None,
-                Some(crate::fasteners_ui::Action::Import(p)) => self.open_import(p, ctx),
+                Some(crate::step_editor::Action::Close) => self.step_editor = None,
+                Some(crate::step_editor::Action::Import(p)) => self.open_import(p, ctx),
                 None => {}
             }
         }

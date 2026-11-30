@@ -88,7 +88,7 @@ pub struct Scan {
     pub unit_mm: f64,
     /// Sorted by score, highest first.
     pub candidates: Vec<Candidate>,
-    /// Every part and sub-assembly (not the top one), in file order, for
+    /// Every part and every sub-assembly (not the top one), for
     /// removing any part by hand.
     pub all_parts: Vec<PartInfo>,
 }
@@ -800,7 +800,9 @@ pub fn scan(text: &str) -> Result<Scan, String> {
         } else {
             st.reps.get(&pd).and_then(|r| part_size(&e, r, unit))
         };
-        if let Some(par) = parent_of.get(&pd) {
+        // every part, and every sub-assembly but the top one
+        let par = parent_of.get(&pd);
+        if par.is_some() || !is_asm {
             all_parts.push(PartInfo {
                 id: pd,
                 name: if disp.is_empty() {
@@ -810,7 +812,10 @@ pub fn scan(text: &str) -> Result<Scan, String> {
                 },
                 instances: n,
                 assembly: is_asm,
-                parent: st.names.get(par).map(|x| x.0.clone()).unwrap_or_default(),
+                parent: par
+                    .and_then(|p| st.names.get(p))
+                    .map(|x| x.0.clone())
+                    .unwrap_or_default(),
                 size_mm: geo.map(|g| g.0),
             });
         }
@@ -1631,6 +1636,50 @@ pub struct Filled {
     pub note: String,
 }
 
+/// Splice new solids (by part name) into the file; parts in `exclude` are
+/// skipped. Each report entry whose solid could not be spliced is marked.
+#[cfg(feature = "occt")]
+fn apply_solids(
+    mut out: String,
+    st: &Structure,
+    exclude: &[u64],
+    solids: &HashMap<String, String>,
+    rep: Vec<crate::holefill::HoleFill>,
+) -> (String, Vec<Filled>) {
+    let mut filled = Vec::new();
+    for h in rep {
+        let mut f = Filled {
+            part: h.part.clone(),
+            holes: h.holes,
+            skipped: h.skipped,
+            volume_added_mm3: h.volume_added_mm3,
+            note: h.note.clone(),
+        };
+        if let Some(step) = solids.get(&h.part) {
+            let pds: Vec<u64> = st
+                .names
+                .iter()
+                .filter(|(id, (disp, _))| disp == &h.part && !exclude.contains(id))
+                .map(|(id, _)| *id)
+                .collect();
+            let res = match pds[..] {
+                [pd] => splice_solid(&out, pd, step),
+                _ => Err("part not found by name".to_string()),
+            };
+            match res {
+                Ok(t) => out = t,
+                Err(err) => {
+                    f.note = format!("not changed: {err}");
+                    f.holes = 0;
+                    f.volume_added_mm3 = 0.0;
+                }
+            }
+        }
+        filled.push(f);
+    }
+    (out, filled)
+}
+
 /// Remove parts and close, in the parts that stay, the holes that the parts
 /// in `fill_for` went through (screws, washers…), up to `max_hole_mm`.
 #[cfg(feature = "occt")]
@@ -1653,39 +1702,44 @@ pub fn remove_and_fill(
     } else {
         crate::holefill::fill_holes(text, &names, unit, max_hole_mm)?
     };
-    let (mut out, removal) = remove(text, part_ids)?;
-    let mut filled = Vec::new();
-    for h in rep {
-        let mut f = Filled {
-            part: h.part.clone(),
-            holes: h.holes,
-            skipped: h.skipped,
-            volume_added_mm3: h.volume_added_mm3,
-            note: h.note.clone(),
-        };
-        if let Some(step) = solids.get(&h.part) {
-            let pds: Vec<u64> = st
-                .names
-                .iter()
-                .filter(|(id, (disp, _))| disp == &h.part && !part_ids.contains(id))
-                .map(|(id, _)| *id)
-                .collect();
-            let res = match pds[..] {
-                [pd] => splice_solid(&out, pd, step),
-                _ => Err("part not found by name".to_string()),
-            };
-            match res {
-                Ok(t) => out = t,
-                Err(err) => {
-                    f.note = format!("not changed: {err}");
-                    f.holes = 0;
-                    f.volume_added_mm3 = 0.0;
-                }
-            }
-        }
-        filled.push(f);
-    }
+    let (out, removal) = remove(text, part_ids)?;
+    let (out, filled) = apply_solids(out, &st, part_ids, &solids, rep);
     Ok((out, removal, filled))
+}
+
+/// Remove small features (holes, bosses, fillets, chamfers, as set in
+/// `opts`) from some parts (all when `parts` is empty), in place in the file.
+#[cfg(feature = "occt")]
+pub fn simplify_parts(
+    text: &str,
+    parts: &[u64],
+    opts: &crate::defeature::DefeatureOptions,
+    max_volume_change: f64,
+) -> Result<(String, Vec<Filled>), String> {
+    let e = parse_part21(text)?;
+    let st = structure(&e);
+    let unit = length_unit_mm(&e);
+    let names: HashSet<String> = parts
+        .iter()
+        .filter_map(|id| st.names.get(id).map(|x| x.0.clone()))
+        .collect();
+    let only = (!parts.is_empty()).then_some(&names);
+    let (solids, rep) = crate::holefill::simplify(text, only, unit, opts, max_volume_change)?;
+    Ok(apply_solids(text.to_string(), &st, &[], &solids, rep))
+}
+
+/// Replace some parts by their bounding box, in place in the file.
+#[cfg(feature = "occt")]
+pub fn parts_to_boxes(text: &str, parts: &[u64]) -> Result<(String, Vec<Filled>), String> {
+    let e = parse_part21(text)?;
+    let st = structure(&e);
+    let unit = length_unit_mm(&e);
+    let names: HashSet<String> = parts
+        .iter()
+        .filter_map(|id| st.names.get(id).map(|x| x.0.clone()))
+        .collect();
+    let (solids, rep) = crate::holefill::to_boxes(text, &names, unit)?;
+    Ok(apply_solids(text.to_string(), &st, &[], &solids, rep))
 }
 
 /// Every #reference points at an existing record.
@@ -2225,5 +2279,66 @@ mod tests {
         // the header and the name of the plate are untouched
         assert_eq!(text.split("DATA;").next(), out.split("DATA;").next());
         assert!(out.contains("LAMIERA"));
+    }
+
+    /// Small holes closed in every part, and a part replaced by its box,
+    /// both written back into the same file.
+    #[cfg(feature = "occt")]
+    #[test]
+    fn simplify_and_box_in_place() {
+        use std::f64::consts::PI;
+        let mut k = crate::occt::kernel().unwrap();
+        let doc = k.xcaf_new_document().unwrap();
+        let mut plate = k.make_box(50.0, 40.0, 2.0).unwrap();
+        for x in [10.0, 25.0, 40.0] {
+            let c = k.make_cylinder(1.0, 10.0).unwrap();
+            let c = k.translate(c, x, 20.0, -2.0).unwrap();
+            plate = k.cut(plate, c).unwrap();
+        }
+        let big = k.make_cylinder(6.0, 10.0).unwrap();
+        let big = k.translate(big, 25.0, 8.0, -2.0).unwrap();
+        let plate = k.cut(plate, big).unwrap();
+        let l = k.xcaf_add_shape(doc, plate).unwrap();
+        k.xcaf_set_name(doc, l, "PIASTRA").unwrap();
+        let coil = k.make_cylinder(4.0, 6.0).unwrap();
+        let coil = k.translate(coil, 25.0, 30.0, 2.0).unwrap();
+        let l = k.xcaf_add_shape(doc, coil).unwrap();
+        k.xcaf_set_name(doc, l, "BOBINA").unwrap();
+        let text = k.xcaf_export_step(doc).unwrap();
+        let opts = crate::defeature::DefeatureOptions {
+            hole_max_diameter_mm: Some(3.0),
+            boss_max_diameter_mm: None,
+            fillet_max_radius_mm: None,
+            chamfer_max_width_mm: None,
+            small_part_max_volume_mm3: None,
+            box_fill_ratio: None,
+            unify: true,
+        };
+        let (out, rep) = simplify_parts(&text, &[], &opts, 0.1).unwrap();
+        let p = rep.iter().find(|r| r.part == "PIASTRA").unwrap();
+        assert_eq!(p.holes, 3, "{rep:?}");
+        assert!(
+            (p.volume_added_mm3 - 3.0 * PI * 2.0).abs() < 1e-3,
+            "{rep:?}"
+        );
+        check_references(&out).unwrap();
+        // the coil becomes a box
+        // free shapes are top-level products: find the id by name
+        let st = structure(&parse_part21(&out).unwrap());
+        let id = st
+            .names
+            .iter()
+            .find(|(_, n)| n.0 == "BOBINA")
+            .map(|(i, _)| *i);
+        let (out2, rep2) = parts_to_boxes(&out, &[id.unwrap()]).unwrap();
+        assert_eq!(rep2.len(), 1);
+        assert!(
+            (rep2[0].volume_added_mm3 - (64.0 * 6.0 - PI * 16.0 * 6.0)).abs() < 1e-3,
+            "{rep2:?}"
+        );
+        let m = crate::step::read(&out2, 0.1).unwrap();
+        let b = m.bodies.iter().find(|b| b.name == "BOBINA").unwrap();
+        assert!((b.volume() - 64.0 * 6.0).abs() < 0.5, "{}", b.volume());
+        assert!((b.min[0] - 21.0).abs() < 1e-6 && (b.max[2] - 8.0).abs() < 1e-6);
     }
 }

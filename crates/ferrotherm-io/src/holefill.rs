@@ -1,34 +1,38 @@
 // FerroTherm — Copyright (c) 2026 Roany Romano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Close the holes left by removed fasteners (OpenCascade).
+//! Change the solids of some parts of a STEP assembly with OpenCascade, for
+//! [`crate::fasteners`] to splice back into the original file:
 //!
-//! For every part that stays, the holes whose axis passes through a removed
-//! fastener (its placed bounding box) and whose diameter fits that fastener
-//! are removed from the solid with `BRepAlgoAPI_Defeaturing`: the faces
-//! around the hole are extended over it, so the hole is filled with the
-//! part's own solid — same body, hence same material — and the plate keeps
-//! its thickness and outline. Countersinks and counterbores go with their
-//! hole. A part whose holes cannot be rebuilt is left as it was.
+//! * [`fill_holes`]: close the holes the removed fasteners went through;
+//! * [`simplify`]: remove small holes, bosses, fillets and chamfers;
+//! * [`to_boxes`]: replace parts by their bounding box.
+//!
+//! Features are removed with `BRepAlgoAPI_Defeaturing`: the faces around a
+//! feature are extended over it, so a hole is filled with the part's own
+//! solid — same body, hence same material — and a plate keeps its thickness
+//! and outline. Every result is checked: it must be a valid solid, no larger
+//! than the original part, and the volume may change only by a bounded
+//! amount; a feature failing the check is left as it was.
 //!
 //! The new solids are returned as small STEP texts (one solid each, in the
-//! file's length unit) for [`crate::fasteners`] to splice into the original
-//! file in place of the old solid.
+//! file's length unit), keyed by part name.
 
 use crate::defeature::{
     analyse, e, flatten, handle, healthy, DefeatureOptions, Instance, Kind, ID, M34, V,
 };
 use crate::occt;
-use occt_wasm::{OcctKernel, ShapeHandle};
+use occt_wasm::{DocumentHandle, OcctKernel, ShapeHandle};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
-/// Holes closed in one part definition.
+/// What was done to one part definition.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct HoleFill {
     pub part: String,
+    /// Features removed (holes, fillets…); 1 for a part replaced by its box.
     pub holes: usize,
-    /// Holes found under a fastener but not rebuildable by OCCT.
+    /// Features found but not removable (the part keeps them).
     pub skipped: usize,
     pub volume_added_mm3: f64,
     pub note: String,
@@ -75,6 +79,14 @@ fn apply(m: &M34, p: V) -> V {
 
 type Bx = (V, V);
 
+fn shape_box(k: &mut OcctKernel, s: ShapeHandle) -> Option<Bx> {
+    let bb = k.get_bounding_box(s, false).ok()?;
+    Some((
+        [bb.min.x, bb.min.y, bb.min.z],
+        [bb.max.x, bb.max.y, bb.max.z],
+    ))
+}
+
 fn placed_box(k: &mut OcctKernel, i: &Instance) -> Option<Bx> {
     let s = handle(i.proto);
     let placed = if i.xf == ID {
@@ -82,11 +94,7 @@ fn placed_box(k: &mut OcctKernel, i: &Instance) -> Option<Bx> {
     } else {
         k.transform(s, &i.xf).ok()?
     };
-    let bb = k.get_bounding_box(placed, false).ok()?;
-    Some((
-        [bb.min.x, bb.min.y, bb.min.z],
-        [bb.max.x, bb.max.y, bb.max.z],
-    ))
+    shape_box(k, placed)
 }
 
 /// Axis-aligned box of a box after a transform (the 8 corners).
@@ -137,47 +145,221 @@ fn lateral(b: &Bx, d: V) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// Close, in the parts that stay, the holes the removed parts went through.
-/// `removed`: names of the removed part definitions (XCAF prototype names).
-/// `unit_mm`: length unit of the file (the new solids are written in it).
-/// Returns the new solids by part name (one-solid STEP texts) and a report.
-pub fn fill_holes(
-    text: &str,
-    removed: &HashSet<String>,
-    unit_mm: f64,
-    max_diameter_mm: f64,
-) -> Result<(HashMap<String, String>, Vec<HoleFill>), String> {
+/// The file read by XCAF, flattened to part instances.
+struct Loaded {
+    k: OcctKernel,
+    doc: DocumentHandle,
+    inst: Vec<Instance>,
+    /// Part names used by more than one part definition (not changed).
+    ambiguous: HashSet<String>,
+}
+
+fn load(text: &str) -> Result<Loaded, String> {
     let mut k = occt::kernel()?;
     let doc = k.xcaf_import_step(text).map_err(e)?;
     let mut inst: Vec<Instance> = Vec::new();
     for root in k.xcaf_get_root_labels(doc).map_err(e)? {
         flatten(&mut k, doc, root, ID, None, &mut inst, 0)?;
     }
+    let mut labels: HashMap<&str, HashSet<i32>> = HashMap::new();
+    for i in &inst {
+        labels
+            .entry(&i.proto_name)
+            .or_default()
+            .insert(i.proto_label);
+    }
+    let ambiguous = labels
+        .into_iter()
+        .filter(|(_, s)| s.len() > 1)
+        .map(|(n, _)| n.to_string())
+        .collect();
+    Ok(Loaded {
+        k,
+        doc,
+        inst,
+        ambiguous,
+    })
+}
+
+/// One part definition per label, in a stable order: (label, name, shape).
+fn definitions(l: &Loaded) -> Vec<(i32, String, u32)> {
+    let mut seen = HashSet::new();
+    let mut v: Vec<(i32, String, u32)> = l
+        .inst
+        .iter()
+        .filter(|i| seen.insert(i.proto_label))
+        .map(|i| (i.proto_label, i.proto_name.clone(), i.proto))
+        .collect();
+    v.sort_by_key(|x| x.0);
+    v
+}
+
+/// The result is a valid solid, no larger than `b0`, and its volume changed
+/// by at most `dv_max` (and grew when `must_grow`).
+fn sane(
+    k: &mut OcctKernel,
+    r: ShapeHandle,
+    b0: &Bx,
+    v_before: f64,
+    dv_max: f64,
+    must_grow: bool,
+) -> bool {
+    if !healthy(k, r) {
+        return false;
+    }
+    let Some(bb) = shape_box(k, r) else {
+        return false;
+    };
+    let tol = 1e-3 * (0..3).map(|q| b0.1[q] - b0.0[q]).fold(1.0, f64::max);
+    let inside = (0..3).all(|q| bb.0[q] >= b0.0[q] - tol && bb.1[q] <= b0.1[q] + tol);
+    let dv = k.get_volume(r).unwrap_or(0.0) - v_before;
+    let grow_ok = !must_grow || dv > 1e-6;
+    inside && grow_ok && dv.abs() <= dv_max + 1e-6
+}
+
+/// Most features tried one by one in a part (each try is a full rebuild).
+const MAX_SINGLE: usize = 40;
+
+/// Remove feature face groups from a solid: all at once, else kind by kind
+/// (`groups[i].2`), else one by one (faces found again by position, at most
+/// [`MAX_SINGLE`]). `groups[i].1`: largest volume change for group i.
+/// Returns (new shape, removed, skipped).
+fn remove_groups(
+    k: &mut OcctKernel,
+    s: ShapeHandle,
+    groups: &[(Vec<ShapeHandle>, f64, u8)],
+    must_grow: bool,
+) -> (ShapeHandle, usize, usize) {
+    let Some(b0) = shape_box(k, s) else {
+        return (s, 0, groups.len());
+    };
+    let batch = |k: &mut OcctKernel, cur: ShapeHandle, gs: &[&(Vec<ShapeHandle>, f64, u8)]| {
+        let all: Vec<ShapeHandle> = gs.iter().flat_map(|g| g.0.clone()).collect();
+        let cap: f64 = gs.iter().map(|g| g.1).sum();
+        let vb = k.get_volume(cur).unwrap_or(0.0);
+        match k.defeature(cur, &all, 1e-4) {
+            Ok(r) if sane(k, r, &b0, vb, cap, must_grow) => Some(r),
+            _ => None,
+        }
+    };
+    let every: Vec<&(Vec<ShapeHandle>, f64, u8)> = groups.iter().collect();
+    if let Some(r) = batch(k, s, &every) {
+        return (r, groups.len(), 0);
+    }
+    let mut kinds: Vec<u8> = groups.iter().map(|g| g.2).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    let (mut cur, mut done, mut skipped) = (s, 0, 0);
+    let mut singles: Vec<&(Vec<ShapeHandle>, f64, u8)> = Vec::new();
+    for kind in kinds {
+        let gs: Vec<&(Vec<ShapeHandle>, f64, u8)> = groups.iter().filter(|g| g.2 == kind).collect();
+        if gs.len() > 1 {
+            if let Some(r) = batch(k, cur, &gs) {
+                cur = r;
+                done += gs.len();
+                continue;
+            }
+        }
+        singles.extend(gs);
+    }
+    if singles.len() > MAX_SINGLE {
+        skipped += singles.len() - MAX_SINGLE;
+        singles.truncate(MAX_SINGLE);
+    }
+    for (faces, cap, _) in singles {
+        let sig: Vec<(V, f64)> = faces
+            .iter()
+            .filter_map(|f| {
+                let c = k.get_surface_center_of_mass(*f).ok()?;
+                Some(([c[0], c[1], c[2]], k.get_surface_area(*f).ok()?))
+            })
+            .collect();
+        let mut found = Vec::new();
+        for f in k.get_sub_shapes(cur, "face").unwrap_or_default() {
+            let (Ok(c), Ok(a)) = (k.get_surface_center_of_mass(f), k.get_surface_area(f)) else {
+                continue;
+            };
+            if sig.iter().any(|(p, ar)| {
+                (p[0] - c[0]).abs() + (p[1] - c[1]).abs() + (p[2] - c[2]).abs() < 1e-6
+                    && (ar - a).abs() < 1e-6 * ar.max(1.0)
+            }) {
+                found.push(f);
+            }
+        }
+        let vb = k.get_volume(cur).unwrap_or(0.0);
+        match k.defeature(cur, &found, 1e-4) {
+            Ok(r) if !found.is_empty() && sane(k, r, &b0, vb, *cap, must_grow) => {
+                cur = r;
+                done += 1;
+            }
+            _ => skipped += 1,
+        }
+    }
+    (cur, done, skipped)
+}
+
+/// Unify coplanar faces if that keeps the volume.
+fn tidy(k: &mut OcctKernel, s: ShapeHandle) -> ShapeHandle {
+    let v = k.get_volume(s).unwrap_or(0.0);
+    match k.unify_same_domain(s) {
+        Ok(u)
+            if healthy(k, u) && (k.get_volume(u).unwrap_or(0.0) - v).abs() <= 1e-6 * v.max(1.0) =>
+        {
+            u
+        }
+        _ => s,
+    }
+}
+
+/// A one-solid STEP text in the file's unit.
+fn export_solid(
+    k: &mut OcctKernel,
+    s: ShapeHandle,
+    name: &str,
+    unit_mm: f64,
+) -> Result<String, String> {
+    let solid = if (unit_mm - 1.0).abs() > 1e-12 {
+        k.scale(s, 0.0, 0.0, 0.0, 1.0 / unit_mm).map_err(e)?
+    } else {
+        s
+    };
+    let d2 = k.xcaf_new_document().map_err(e)?;
+    let l = k.xcaf_add_shape(d2, solid).map_err(e)?;
+    let _ = k.xcaf_set_name(d2, l, name);
+    let step = k.xcaf_export_step(d2).map_err(e)?;
+    let _ = k.xcaf_close(d2);
+    Ok(step)
+}
+
+type Out = (HashMap<String, String>, Vec<HoleFill>);
+
+/// Close, in the parts that stay, the holes the removed parts went through.
+/// `removed`: names of the removed part definitions (XCAF prototype names).
+/// `unit_mm`: length unit of the file (the new solids are written in it).
+pub fn fill_holes(
+    text: &str,
+    removed: &HashSet<String>,
+    unit_mm: f64,
+    max_diameter_mm: f64,
+) -> Result<Out, String> {
+    let mut l = load(text)?;
+    let k = &mut l.k;
     // placed boxes of the removed instances
     let mut gone: Vec<Bx> = Vec::new();
-    for i in inst.iter().filter(|i| removed.contains(&i.proto_name)) {
-        if let Some(b) = placed_box(&mut k, i) {
+    for i in l.inst.iter().filter(|i| removed.contains(&i.proto_name)) {
+        if let Some(b) = placed_box(k, i) {
             gone.push(b);
         }
     }
     // per kept part definition: the removed boxes in its own frame
-    let mut local: HashMap<i32, (String, u32, Vec<Bx>)> = HashMap::new();
-    let mut names_seen: HashMap<String, HashSet<i32>> = HashMap::new();
-    for i in inst.iter().filter(|i| !removed.contains(&i.proto_name)) {
-        names_seen
-            .entry(i.proto_name.clone())
-            .or_default()
-            .insert(i.proto_label);
-        let Some(hb) = placed_box(&mut k, i) else {
-            continue;
-        };
+    let mut local: HashMap<i32, Vec<Bx>> = HashMap::new();
+    for i in l.inst.iter().filter(|i| !removed.contains(&i.proto_name)) {
+        let Some(hb) = placed_box(k, i) else { continue };
         let inv = inverse(&i.xf);
-        let entry = local
-            .entry(i.proto_label)
-            .or_insert_with(|| (i.proto_name.clone(), i.proto, Vec::new()));
+        let entry = local.entry(i.proto_label).or_default();
         for g in &gone {
             if overlap(&hb, g, 0.5) {
-                entry.2.push(transform_box(&inv, g));
+                entry.push(transform_box(&inv, g));
             }
         }
     }
@@ -192,147 +374,156 @@ pub fn fill_holes(
     };
     let mut out = HashMap::new();
     let mut report = Vec::new();
-    let mut labels: Vec<i32> = local.keys().copied().collect();
-    labels.sort_unstable();
-    for lab in labels {
-        let (name, proto, boxes) = &local[&lab];
-        if boxes.is_empty() {
+    for (lab, name, proto) in definitions(&l) {
+        let Some(boxes) = local.get(&lab).filter(|b| !b.is_empty()) else {
+            continue;
+        };
+        if removed.contains(&name) {
             continue;
         }
         let mut rep = HoleFill {
             part: name.clone(),
             ..Default::default()
         };
-        if names_seen.get(name).is_some_and(|s| s.len() > 1) {
+        if l.ambiguous.contains(&name) {
             rep.note = "several parts share this name: not changed".into();
             report.push(rep);
             continue;
         }
-        let s = handle(*proto);
-        let Ok(bb0) = k.get_bounding_box(s, false) else {
-            continue;
-        };
-        let b0: Bx = (
-            [bb0.min.x, bb0.min.y, bb0.min.z],
-            [bb0.max.x, bb0.max.y, bb0.max.z],
-        );
-        let holes: Vec<(Vec<ShapeHandle>, f64)> = analyse(&mut k, s, &opts)
+        let k = &mut l.k;
+        let s = handle(proto);
+        let Some(b0) = shape_box(k, s) else { continue };
+        let groups: Vec<(Vec<ShapeHandle>, f64, u8)> = analyse(k, s, &opts)
             .into_iter()
             .filter(|f| f.kind == Kind::Hole)
-            .filter(|f| {
-                let Some((a, d, r)) = f.axis else {
-                    return false;
-                };
-                boxes
+            .filter_map(|f| {
+                let (a, d, r) = f.axis?;
+                let under = boxes
                     .iter()
-                    .any(|b| line_hits_box(a, d, b, 0.3) && 2.0 * r <= 1.15 * lateral(b, d) + 0.6)
-            })
-            .map(|f| {
-                // most material a closed hole can add: r² π × the part's
-                // length along the axis
-                let (_, d, r) = f.axis.unwrap_or(([0.0; 3], [0.0, 0.0, 1.0], 0.0));
+                    .any(|b| line_hits_box(a, d, b, 0.3) && 2.0 * r <= 1.15 * lateral(b, d) + 0.6);
+                // most material a closed hole can add: r² π × the part's length along the axis
                 let len: f64 = (0..3).map(|q| (b0.1[q] - b0.0[q]) * d[q].abs()).sum();
-                (f.faces, std::f64::consts::PI * r * r * len)
+                under.then_some((f.faces, std::f64::consts::PI * r * r * len * 1.05, 0))
             })
             .collect();
-        if holes.is_empty() {
+        if groups.is_empty() {
             continue;
         }
         let v0 = k.get_volume(s).unwrap_or(0.0);
-        // a closed hole never makes the part larger, and adds at most the
-        // hole's own volume (OCCT sometimes extends a face far away)
-        let sane = |k: &mut OcctKernel, r: ShapeHandle, v_before: f64, v_max: f64| -> bool {
-            if !healthy(k, r) {
-                return false;
-            }
-            let Ok(bb) = k.get_bounding_box(r, false) else {
-                return false;
-            };
-            let tol = 1e-3 * (0..3).map(|q| b0.1[q] - b0.0[q]).fold(1.0, f64::max);
-            let inside = [bb.min.x, bb.min.y, bb.min.z]
-                .iter()
-                .zip(&b0.0)
-                .all(|(a, b)| *a >= b - tol)
-                && [bb.max.x, bb.max.y, bb.max.z]
-                    .iter()
-                    .zip(&b0.1)
-                    .all(|(a, b)| *a <= b + tol);
-            let dv = k.get_volume(r).unwrap_or(0.0) - v_before;
-            inside && dv > 1e-6 && dv <= 1.05 * v_max + 1e-6
-        };
-        let all: Vec<ShapeHandle> = holes.iter().flat_map(|h| h.0.clone()).collect();
-        let v_all: f64 = holes.iter().map(|h| h.1).sum();
-        let mut cur = s;
-        match k.defeature(s, &all, 1e-4) {
-            Ok(r) if sane(&mut k, r, v0, v_all) => {
-                cur = r;
-                rep.holes = holes.len();
-            }
-            _ => {
-                // one hole at a time (faces found again by position)
-                for (h, vmax) in &holes {
-                    let sig: Vec<(V, f64)> = h
-                        .iter()
-                        .filter_map(|f| {
-                            let c = k.get_surface_center_of_mass(*f).ok()?;
-                            Some(([c[0], c[1], c[2]], k.get_surface_area(*f).ok()?))
-                        })
-                        .collect();
-                    let faces = k.get_sub_shapes(cur, "face").unwrap_or_default();
-                    let mut found = Vec::new();
-                    for f in faces {
-                        let (Ok(c), Ok(a)) =
-                            (k.get_surface_center_of_mass(f), k.get_surface_area(f))
-                        else {
-                            continue;
-                        };
-                        if sig.iter().any(|(p, ar)| {
-                            (p[0] - c[0]).abs() + (p[1] - c[1]).abs() + (p[2] - c[2]).abs() < 1e-6
-                                && (ar - a).abs() < 1e-6 * ar.max(1.0)
-                        }) {
-                            found.push(f);
-                        }
-                    }
-                    let vb = k.get_volume(cur).unwrap_or(0.0);
-                    match k.defeature(cur, &found, 1e-4) {
-                        Ok(r) if !found.is_empty() && sane(&mut k, r, vb, *vmax) => {
-                            cur = r;
-                            rep.holes += 1;
-                        }
-                        _ => rep.skipped += 1,
-                    }
-                }
-            }
-        }
-        if rep.holes == 0 {
+        let (cur, done, skipped) = remove_groups(k, s, &groups, true);
+        rep.holes = done;
+        rep.skipped = skipped;
+        if done == 0 {
             rep.note = "OpenCascade could not close these holes: part not changed".into();
             report.push(rep);
             continue;
         }
-        if let Ok(u) = k.unify_same_domain(cur) {
-            let vc = k.get_volume(cur).unwrap_or(0.0);
-            if healthy(&mut k, u)
-                && (k.get_volume(u).unwrap_or(0.0) - vc).abs() <= 1e-6 * vc.max(1.0)
-            {
-                cur = u;
-            }
-        }
+        let cur = tidy(k, cur);
         rep.volume_added_mm3 = k.get_volume(cur).unwrap_or(v0) - v0;
-        // write the solid alone, in the file's unit
-        let solid = if (unit_mm - 1.0).abs() > 1e-12 {
-            k.scale(cur, 0.0, 0.0, 0.0, 1.0 / unit_mm).map_err(e)?
-        } else {
-            cur
-        };
-        let d2 = k.xcaf_new_document().map_err(e)?;
-        let l = k.xcaf_add_shape(d2, solid).map_err(e)?;
-        let _ = k.xcaf_set_name(d2, l, name);
-        let step = k.xcaf_export_step(d2).map_err(e)?;
-        let _ = k.xcaf_close(d2);
-        out.insert(name.clone(), step);
+        out.insert(name.clone(), export_solid(k, cur, &name, unit_mm)?);
         report.push(rep);
     }
-    let _ = k.xcaf_close(doc);
+    let _ = l.k.xcaf_close(l.doc);
+    Ok((out, report))
+}
+
+/// Remove small features (holes, bosses, fillets, chamfers, as set in
+/// `opts`) from the parts named in `only` (all parts when None). The volume
+/// may change by at most `max_volume_change` (fraction) per part.
+pub fn simplify(
+    text: &str,
+    only: Option<&HashSet<String>>,
+    unit_mm: f64,
+    opts: &DefeatureOptions,
+    max_volume_change: f64,
+) -> Result<Out, String> {
+    let mut l = load(text)?;
+    let mut out = HashMap::new();
+    let mut report = Vec::new();
+    for (_, name, proto) in definitions(&l) {
+        if only.is_some_and(|o| !o.contains(&name)) {
+            continue;
+        }
+        let k = &mut l.k;
+        let s = handle(proto);
+        let feats = analyse(k, s, opts);
+        if feats.is_empty() {
+            continue;
+        }
+        let mut rep = HoleFill {
+            part: name.clone(),
+            ..Default::default()
+        };
+        if l.ambiguous.contains(&name) {
+            rep.note = "several parts share this name: not changed".into();
+            report.push(rep);
+            continue;
+        }
+        let v0 = k.get_volume(s).unwrap_or(0.0);
+        let cap = max_volume_change * v0;
+        let groups: Vec<(Vec<ShapeHandle>, f64, u8)> = feats
+            .into_iter()
+            .map(|f| {
+                let kind = match f.kind {
+                    Kind::Hole => 0,
+                    Kind::Boss => 1,
+                    Kind::Fillet => 2,
+                    Kind::Chamfer => 3,
+                };
+                (f.faces, cap, kind)
+            })
+            .collect();
+        let (cur, done, skipped) = remove_groups(k, s, &groups, false);
+        rep.holes = done;
+        rep.skipped = skipped;
+        if done == 0 {
+            rep.note = "OpenCascade could not remove these features: part not changed".into();
+            report.push(rep);
+            continue;
+        }
+        let cur = tidy(k, cur);
+        rep.volume_added_mm3 = k.get_volume(cur).unwrap_or(v0) - v0;
+        out.insert(name.clone(), export_solid(k, cur, &name, unit_mm)?);
+        report.push(rep);
+    }
+    let _ = l.k.xcaf_close(l.doc);
+    Ok((out, report))
+}
+
+/// Replace the parts named in `only` by their bounding box (in their own
+/// frame): the simplest thermal stand-in for a connector, a relay, a coil…
+pub fn to_boxes(text: &str, only: &HashSet<String>, unit_mm: f64) -> Result<Out, String> {
+    let mut l = load(text)?;
+    let mut out = HashMap::new();
+    let mut report = Vec::new();
+    for (_, name, proto) in definitions(&l) {
+        if !only.contains(&name) {
+            continue;
+        }
+        let mut rep = HoleFill {
+            part: name.clone(),
+            ..Default::default()
+        };
+        if l.ambiguous.contains(&name) {
+            rep.note = "several parts share this name: not changed".into();
+            report.push(rep);
+            continue;
+        }
+        let k = &mut l.k;
+        let s = handle(proto);
+        let (Some(b), Ok(v0)) = (shape_box(k, s), k.get_volume(s)) else {
+            continue;
+        };
+        let d = [0, 1, 2].map(|q| (b.1[q] - b.0[q]).max(1e-3));
+        let bx = k.make_box(d[0], d[1], d[2]).map_err(e)?;
+        let bx = k.translate(bx, b.0[0], b.0[1], b.0[2]).map_err(e)?;
+        rep.holes = 1;
+        rep.volume_added_mm3 = d[0] * d[1] * d[2] - v0;
+        rep.note = "replaced by its bounding box".into();
+        out.insert(name.clone(), export_solid(k, bx, &name, unit_mm)?);
+        report.push(rep);
+    }
+    let _ = l.k.xcaf_close(l.doc);
     Ok((out, report))
 }
 

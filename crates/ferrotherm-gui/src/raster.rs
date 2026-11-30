@@ -121,6 +121,19 @@ impl Raster {
         }
     }
 
+    /// One triangle (screen x, y, depth).
+    pub fn draw_tri(
+        &mut self,
+        a: [f32; 3],
+        b: [f32; 3],
+        c: [f32; 3],
+        color: Color32,
+        id: u32,
+        group: u32,
+    ) {
+        self.tri(a, b, c, color, id, group);
+    }
+
     pub fn draw(&mut self, prims: &[Prim]) {
         for q in prims {
             self.tri(q.p[0], q.p[1], q.p[2], q.color, q.id, q.group);
