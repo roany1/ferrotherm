@@ -1803,7 +1803,7 @@ pub fn simplify_parts(
     let pcbs = pcb_names(&e, &st, unit);
     let names: HashSet<String> = names.difference(&pcbs).cloned().collect();
     let (mut solids, mut rep) =
-        crate::holefill::simplify(text, Some(&names), unit, opts, max_volume_change)?;
+        crate::holefill::simplify_guarded(text, Some(&names), unit, opts, max_volume_change)?;
     protect_pcbs(&pcbs, &mut solids, &mut rep);
     Ok(apply_solids(text.to_string(), &st, &[], &solids, rep))
 }

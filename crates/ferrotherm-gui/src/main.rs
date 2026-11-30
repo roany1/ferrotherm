@@ -41,6 +41,9 @@ fn run(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result {
 }
 
 fn main() -> eframe::Result {
+    // a copy of this program started to run OpenCascade work in isolation
+    ferrotherm_io::holefill::run_worker_if_asked();
+    ferrotherm_io::holefill::enable_worker_process();
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     // FERROTHERM_RENDERER=glow forces OpenGL (e.g. old drivers, remote desktop).
     let forced = std::env::var("FERROTHERM_RENDERER").ok();

@@ -476,15 +476,44 @@ pub fn simplify(
     opts: &DefeatureOptions,
     max_volume_change: f64,
 ) -> Result<Out, String> {
-    let mut l = load(text)?;
     let mut out = HashMap::new();
     let mut report = Vec::new();
+    simplify_each(
+        text,
+        only,
+        unit_mm,
+        opts,
+        max_volume_change,
+        &mut |_| {},
+        &mut |rep, solid| {
+            if let Some(st) = solid {
+                out.insert(rep.part.clone(), st);
+            }
+            report.push(rep);
+        },
+    )?;
+    Ok((out, report))
+}
+
+/// [`simplify`], part by part: `on_start(name)` before each part is worked
+/// on, `on_part(report, new solid)` after it.
+pub fn simplify_each(
+    text: &str,
+    only: Option<&HashSet<String>>,
+    unit_mm: f64,
+    opts: &DefeatureOptions,
+    max_volume_change: f64,
+    on_start: &mut dyn FnMut(&str),
+    on_part: &mut dyn FnMut(HoleFill, Option<String>),
+) -> Result<(), String> {
+    let mut l = load(text)?;
     let defs: Vec<(i32, String, u32)> = definitions(&l)
         .into_iter()
         .filter(|d| only.is_none_or(|o| o.contains(&d.1)))
         .collect();
     let n = defs.len().max(1);
     for (i, (_, name, proto)) in defs.into_iter().enumerate() {
+        on_start(&name);
         let k = &mut l.k;
         let s = handle(proto);
         let nfaces = k.get_sub_shapes(s, "face").map(|f| f.len()).unwrap_or(0);
@@ -492,27 +521,24 @@ pub fn simplify(
             i as f32 / n as f32,
             &format!("simplifying {}/{n}: {name} ({nfaces} faces)", i + 1),
         );
-        if nfaces > MAX_FACES {
-            report.push(HoleFill {
-                part: name.clone(),
-                note: format!(
-                    "{nfaces} faces: too complex to simplify here, replace it by its box"
-                ),
-                ..Default::default()
-            });
-            continue;
-        }
-        let feats = analyse(k, s, opts);
-        if feats.is_empty() {
-            continue;
-        }
         let mut rep = HoleFill {
             part: name.clone(),
             ..Default::default()
         };
+        if nfaces > MAX_FACES {
+            rep.note =
+                format!("{nfaces} faces: too complex to simplify here, replace it by its box");
+            on_part(rep, None);
+            continue;
+        }
         if l.ambiguous.contains(&name) {
             rep.note = "several parts share this name: not changed".into();
-            report.push(rep);
+            on_part(rep, None);
+            continue;
+        }
+        let feats = analyse(k, s, opts);
+        if feats.is_empty() {
+            on_part(rep, None);
             continue;
         }
         let v0 = k.get_volume(s).unwrap_or(0.0);
@@ -534,15 +560,270 @@ pub fn simplify(
         rep.skipped = skipped;
         if done == 0 {
             rep.note = "OpenCascade could not remove these features: part not changed".into();
-            report.push(rep);
+            on_part(rep, None);
             continue;
         }
         let cur = tidy(k, cur);
         rep.volume_added_mm3 = k.get_volume(cur).unwrap_or(v0) - v0;
-        out.insert(name.clone(), export_solid(k, cur, &name, unit_mm)?);
-        report.push(rep);
+        let solid = export_solid(k, cur, &name, unit_mm)?;
+        on_part(rep, Some(solid));
     }
     let _ = l.k.xcaf_close(l.doc);
+    Ok(())
+}
+
+// ------------------------------------------------------------ worker process
+
+/// Run long OpenCascade work in a child process (the running executable
+/// started with [`WORKER_ARG`]), so a part that takes too long can be
+/// abandoned. Off by default (tests run in process); the applications turn
+/// it on at start-up.
+static ISOLATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// First argument that makes an executable run as a worker.
+pub const WORKER_ARG: &str = "--ferrotherm-occt-worker";
+
+/// Most time one part may take in the worker, seconds.
+pub const PART_TIMEOUT_S: u64 = 90;
+
+/// Use a worker process for simplification (applications call this once).
+pub fn enable_worker_process() {
+    ISOLATE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Job {
+    step: std::path::PathBuf,
+    names: Vec<String>,
+    unit_mm: f64,
+    opts: DefeatureOptions,
+    max_volume_change: f64,
+    out_dir: std::path::PathBuf,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Msg {
+    Start(String),
+    Done {
+        part: String,
+        holes: usize,
+        skipped: usize,
+        volume_added_mm3: f64,
+        note: String,
+        solid: Option<std::path::PathBuf>,
+    },
+    Progress(f32, String),
+}
+
+/// If the program was started as a worker, do the job and exit. Call first
+/// thing in `main`.
+pub fn run_worker_if_asked() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) != Some(WORKER_ARG) {
+        return;
+    }
+    let code = match worker(args.get(2).map(String::as_str).unwrap_or("")) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("worker: {e}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+fn send(m: &Msg) {
+    use std::io::Write;
+    if let Ok(s) = serde_json::to_string(m) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{s}");
+        let _ = out.flush();
+    }
+}
+
+fn worker(job_path: &str) -> Result<(), String> {
+    let job: Job =
+        serde_json::from_str(&std::fs::read_to_string(job_path).map_err(e)?).map_err(e)?;
+    let text = std::fs::read_to_string(&job.step).map_err(e)?;
+    let names: HashSet<String> = job.names.iter().cloned().collect();
+    set_progress(Some(std::sync::Arc::new(|f, w| {
+        send(&Msg::Progress(f, w.to_string()))
+    })));
+    let mut idx = 0usize;
+    simplify_each(
+        &text,
+        Some(&names),
+        job.unit_mm,
+        &job.opts,
+        job.max_volume_change,
+        &mut |n| send(&Msg::Start(n.to_string())),
+        &mut |r, solid| {
+            let path = solid.and_then(|s| {
+                idx += 1;
+                let p = job.out_dir.join(format!("solid{idx}.stp"));
+                std::fs::write(&p, s).ok().map(|_| p)
+            });
+            send(&Msg::Done {
+                part: r.part,
+                holes: r.holes,
+                skipped: r.skipped,
+                volume_added_mm3: r.volume_added_mm3,
+                note: r.note,
+                solid: path,
+            });
+        },
+    )
+}
+
+/// [`simplify`] in worker processes, at most [`PART_TIMEOUT_S`] per part;
+/// falls back to in-process work when workers are not enabled.
+pub fn simplify_guarded(
+    text: &str,
+    only: Option<&HashSet<String>>,
+    unit_mm: f64,
+    opts: &DefeatureOptions,
+    max_volume_change: f64,
+) -> Result<Out, String> {
+    let (true, Some(only)) = (ISOLATE.load(std::sync::atomic::Ordering::Relaxed), only) else {
+        return simplify(text, only, unit_mm, opts, max_volume_change);
+    };
+    use std::io::BufRead;
+    use std::sync::mpsc::RecvTimeoutError;
+    let exe = std::env::current_exe().map_err(e)?;
+    static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ferrotherm-worker-{}-{}",
+        std::process::id(),
+        RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).map_err(e)?;
+    let step = dir.join("model.stp");
+    std::fs::write(&step, text).map_err(e)?;
+    let mut todo: Vec<String> = only.iter().cloned().collect();
+    let mut out = HashMap::new();
+    let mut report = Vec::new();
+    let total = todo.len().max(1);
+    while !todo.is_empty() {
+        let before = todo.len();
+        let job = Job {
+            step: step.clone(),
+            names: todo.clone(),
+            unit_mm,
+            opts: opts.clone(),
+            max_volume_change,
+            out_dir: dir.clone(),
+        };
+        let job_path = dir.join("job.json");
+        std::fs::write(&job_path, serde_json::to_string(&job).map_err(e)?).map_err(e)?;
+        let mut child = std::process::Command::new(&exe)
+            .arg(WORKER_ARG)
+            .arg(&job_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(e)?;
+        let stdout = child.stdout.take().ok_or("worker without output")?;
+        let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if let Ok(m) = serde_json::from_str::<Msg>(&line) {
+                    if tx.send(m).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        // loading the file has no per-part deadline; each part has one
+        let mut current: Option<String> = None;
+        let mut deadline: Option<std::time::Instant> = None;
+        loop {
+            let wait = deadline
+                .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or(std::time::Duration::from_secs(3600));
+            match rx.recv_timeout(wait) {
+                Ok(Msg::Start(n)) => {
+                    current = Some(n);
+                    deadline = Some(
+                        std::time::Instant::now() + std::time::Duration::from_secs(PART_TIMEOUT_S),
+                    );
+                }
+                Ok(Msg::Progress(_, w)) => {
+                    let done = total - todo.len();
+                    progress(done as f32 / total as f32, &w);
+                }
+                Ok(Msg::Done {
+                    part,
+                    holes,
+                    skipped,
+                    volume_added_mm3,
+                    note,
+                    solid,
+                }) => {
+                    todo.retain(|t| t != &part);
+                    if let Some(p) = solid {
+                        if let Ok(st) = std::fs::read_to_string(&p) {
+                            out.insert(part.clone(), st);
+                        }
+                    }
+                    report.push(HoleFill {
+                        part,
+                        holes,
+                        skipped,
+                        volume_added_mm3,
+                        note,
+                    });
+                    current = None;
+                    deadline = None;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(n) = current.take() {
+                        todo.retain(|t| t != &n);
+                        report.push(HoleFill {
+                            part: n,
+                            note: format!(
+                                "took more than {PART_TIMEOUT_S} s in OpenCascade: not changed, replace it by its box"
+                            ),
+                            ..Default::default()
+                        });
+                    }
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let ok = child.wait().map(|st| st.success()).unwrap_or(false);
+                    if ok && current.is_none() {
+                        // finished: names it did not find are not parts
+                        todo.clear();
+                    }
+                    if let Some(n) = current.take() {
+                        // the worker died on this part
+                        todo.retain(|t| t != &n);
+                        report.push(HoleFill {
+                            part: n,
+                            note: "OpenCascade stopped on this part: not changed".into(),
+                            ..Default::default()
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        if todo.len() == before {
+            // the worker could not even start (or skipped them all silently)
+            for n in todo.drain(..) {
+                report.push(HoleFill {
+                    part: n,
+                    note: "not processed (worker failed)".into(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok((out, report))
 }
 

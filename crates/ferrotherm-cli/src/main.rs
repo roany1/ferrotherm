@@ -415,6 +415,9 @@ fn numbers(s: &str, what: &str) -> Result<Vec<f64>> {
 }
 
 fn main() -> Result<()> {
+    // a copy of this program started to run OpenCascade work in isolation
+    ferrotherm_io::holefill::run_worker_if_asked();
+    ferrotherm_io::holefill::enable_worker_process();
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Zoom {

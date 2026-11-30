@@ -414,10 +414,16 @@ finestra di import. Il file salvato è lo stesso STEP di partenza: cambiano
 solo i pezzi tolti e i solidi semplificati; intestazione, unità, nomi,
 colori, PCB, componenti e posizioni restano identici.
 
-Su assiemi grandi la semplificazione di tutti i pezzi richiede alcuni
+Il lavoro di OpenCascade gira in un processo separato: un pezzo che
+impiega più di 90 s viene lasciato com'era (il report consiglia di
+sostituirlo con il blocco) e si passa al successivo. Su assiemi grandi la
+semplificazione richiede comunque alcuni
 minuti (sul GCU di prova, 305 pezzi, vedi le note di verifica): conviene
 semplificare prima solo i pezzi che contano termicamente (scatola, coperchio,
 dissipatori) selezionandoli e scegliendo *selected*.
+
+Cosa c'è e cosa manca rispetto alla specifica completa di un semplificatore
+CAD: [editor-step-stato.md](editor-step-stato.md).
 
 #### Minuterie e pezzi inutili
 
