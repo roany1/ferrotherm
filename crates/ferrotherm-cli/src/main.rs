@@ -971,6 +971,13 @@ fn main() -> Result<()> {
                     .collect()
             };
             let t0 = std::time::Instant::now();
+            ferrotherm_io::holefill::set_progress(Some(std::sync::Arc::new(move |f, w| {
+                eprintln!(
+                    "[{:>6.1} s {:>3.0}%] {w}",
+                    t0.elapsed().as_secs_f64(),
+                    f * 100.0
+                )
+            })));
             let print = |rep: &[fasteners::Filled]| {
                 for f in rep {
                     println!(

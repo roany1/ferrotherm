@@ -74,6 +74,40 @@ impl DefeatureOptionsLite {
 
 type JobResult = Result<(Loaded, String, Vec<Filled>), String>;
 
+/// A choice in the right-click menu of a part.
+#[derive(Clone, Copy, PartialEq)]
+enum MenuAction {
+    SelectOnly,
+    AddToSelection,
+    SelectIdentical,
+    SelectGroup,
+    Hide,
+    Isolate,
+    ShowAll,
+    ToggleProtect,
+    Remove,
+    RemoveIdentical,
+    CloseHoles,
+    Simplify,
+    ToBox,
+    ZoomTo,
+}
+
+/// What the right-click menu shows about a part.
+struct MenuInfo {
+    id: u64,
+    name: String,
+    parent: String,
+    instances: usize,
+    size: Option<[f64; 3]>,
+    volume: Option<f64>,
+    pcb: bool,
+    fastener: Option<String>,
+    protected: bool,
+    /// Parts the actions apply to (the selection when the part is in it).
+    targets: usize,
+}
+
 /// What the app should do after a frame.
 pub enum Action {
     Close,
@@ -92,6 +126,8 @@ pub struct StepEditor {
     undo: Vec<(Arc<String>, String)>,
     redo: Vec<(Arc<String>, String)>,
     job: Option<(Receiver<JobResult>, String)>,
+    /// Progress of the running operation (fraction, what).
+    prog: Arc<std::sync::Mutex<(f32, String)>>,
     /// Pending history entry for the running job (previous text, label).
     pending: Option<(Arc<String>, String, bool)>,
     status: Option<(bool, String)>,
@@ -105,6 +141,15 @@ pub struct StepEditor {
     // selection
     selected: HashSet<u64>,
     hidden: HashSet<u64>,
+    /// Never removed, simplified or boxed.
+    protected: HashSet<u64>,
+    /// Parts whose solid was changed by an operation (by name).
+    modified: HashSet<String>,
+    /// Part under the pointer when the 3D menu was opened.
+    menu_part: Option<u64>,
+    /// Camera target box requested by "Zoom to".
+    zoom_to: Option<([f32; 3], [f32; 3])>,
+    min_volume: f64,
     tab: Tab,
     filter: String,
     small_mm: f64,
@@ -193,6 +238,95 @@ fn size_text(s: Option<[f64; 3]>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+/// The right-click menu of a part; returns the choice.
+fn part_menu(ui: &mut Ui, m: &MenuInfo) -> Option<MenuAction> {
+    let mut out = None;
+    ui.label(RichText::new(&m.name).strong());
+    let mut info = format!("×{} · {} mm", m.instances, size_text(m.size));
+    if let Some(v) = m.volume {
+        info += &format!(" · {v:.0} mm³");
+    }
+    ui.label(RichText::new(info).small().weak());
+    if !m.parent.is_empty() {
+        ui.label(RichText::new(format!("in {}", m.parent)).small().weak());
+    }
+    if let Some(f) = &m.fastener {
+        ui.label(RichText::new(format!("fastener: {f}")).small());
+    }
+    if m.pcb {
+        ui.label(RichText::new("PCB: geometry kept as it is").small());
+    }
+    if m.protected {
+        ui.label(
+            RichText::new("protected")
+                .small()
+                .color(Color32::from_rgb(120, 200, 120)),
+        );
+    }
+    let n = if m.targets > 1 {
+        format!(" ({} selected)", m.targets)
+    } else {
+        String::new()
+    };
+    ui.separator();
+    let mut item = |ui: &mut Ui, label: &str, a: MenuAction, enabled: bool| {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            out = Some(a);
+            ui.close();
+        }
+    };
+    item(ui, "Select only this", MenuAction::SelectOnly, true);
+    item(ui, "Add to selection", MenuAction::AddToSelection, true);
+    item(
+        ui,
+        "Select identical parts (same size)",
+        MenuAction::SelectIdentical,
+        true,
+    );
+    item(
+        ui,
+        "Select parts of the same assembly",
+        MenuAction::SelectGroup,
+        true,
+    );
+    ui.separator();
+    item(ui, &format!("Zoom to{n}"), MenuAction::ZoomTo, true);
+    item(ui, &format!("Hide{n}"), MenuAction::Hide, true);
+    item(ui, &format!("Show only this{n}"), MenuAction::Isolate, true);
+    item(ui, "Show all", MenuAction::ShowAll, true);
+    ui.separator();
+    let prot = if m.protected {
+        "Unprotect"
+    } else {
+        "Protect (never remove or change)"
+    };
+    item(ui, &format!("{prot}{n}"), MenuAction::ToggleProtect, true);
+    let free = !m.protected;
+    item(ui, &format!("Remove{n}"), MenuAction::Remove, free);
+    item(
+        ui,
+        "Remove all identical parts",
+        MenuAction::RemoveIdentical,
+        free,
+    );
+    let geo = free && !m.pcb;
+    item(ui, &format!("Close holes{n}"), MenuAction::CloseHoles, geo);
+    item(
+        ui,
+        &format!("Simplify (current settings){n}"),
+        MenuAction::Simplify,
+        geo,
+    );
+    item(
+        ui,
+        &format!("Replace by bounding box{n}"),
+        MenuAction::ToBox,
+        geo,
+    );
+    let _ = m.id;
+    out
+}
+
 impl StepEditor {
     pub fn open(path: PathBuf, ctx: &egui::Context) -> Self {
         let mut ed = StepEditor {
@@ -201,6 +335,7 @@ impl StepEditor {
             undo: Vec::new(),
             redo: Vec::new(),
             job: None,
+            prog: Arc::new(std::sync::Mutex::new((0.0, String::new()))),
             pending: None,
             status: None,
             report: Vec::new(),
@@ -211,6 +346,11 @@ impl StepEditor {
             vp: Viewport::default(),
             selected: HashSet::new(),
             hidden: HashSet::new(),
+            protected: HashSet::new(),
+            modified: HashSet::new(),
+            menu_part: None,
+            zoom_to: None,
+            min_volume: 50.0,
             tab: Tab::Parts,
             filter: String::new(),
             small_mm: 3.0,
@@ -246,8 +386,20 @@ impl StepEditor {
         self.pending = Some((text.clone(), label.to_string(), true));
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
+        let prog = self.prog.clone();
+        if let Ok(mut p) = prog.lock() {
+            *p = (0.0, String::new());
+        }
         std::thread::spawn(move || {
+            let ctx3 = ctx2.clone();
+            ferrotherm_io::holefill::set_progress(Some(Arc::new(move |f, w| {
+                if let Ok(mut p) = prog.lock() {
+                    *p = (f, w.to_string());
+                }
+                ctx3.request_repaint();
+            })));
             let _ = tx.send(run(text, op));
+            ferrotherm_io::holefill::set_progress(None);
             ctx2.request_repaint();
         });
         self.job = Some((rx, format!("{label}…")));
@@ -282,6 +434,11 @@ impl StepEditor {
                 }
                 self.set_model(l);
                 self.status = Some((true, msg));
+                for f in &rep {
+                    if f.holes > 0 {
+                        self.modified.insert(f.part.clone());
+                    }
+                }
                 self.report = rep;
             }
             Err(e) => {
@@ -334,6 +491,243 @@ impl StepEditor {
             .as_ref()
             .map(|c| c.scan.candidates.iter().map(|x| x.id).collect())
             .unwrap_or_default()
+    }
+
+    /// Information for the right-click menu of a part.
+    fn menu_info(&self, id: u64) -> Option<MenuInfo> {
+        let c = self.cur.as_ref()?;
+        let p = c.scan.all_parts.iter().find(|p| p.id == id)?;
+        let vols: Vec<f64> = c
+            .model
+            .bodies
+            .iter()
+            .filter(|b| b.name == p.name && !b.bbox_only)
+            .map(|b| b.volume().abs())
+            .collect();
+        let volume = (!vols.is_empty()).then(|| vols.iter().sum::<f64>() / vols.len() as f64);
+        let fastener = c.scan.candidates.iter().find(|x| x.id == id).map(|x| {
+            format!(
+                "{} {:.0}%{}",
+                x.kind.label(),
+                x.score * 100.0,
+                if x.suggested { " (suggested)" } else { "" }
+            )
+        });
+        let targets = if self.selected.contains(&id) {
+            self.selected.len()
+        } else {
+            1
+        };
+        Some(MenuInfo {
+            id,
+            name: p.name.clone(),
+            parent: p.parent.clone(),
+            instances: p.instances,
+            size: p.size_mm,
+            volume,
+            pcb: p.pcb,
+            fastener,
+            protected: self.protected.contains(&id),
+            targets,
+        })
+    }
+
+    /// Parts an action on `id` applies to: the selection when `id` is in it.
+    fn targets(&self, id: u64) -> Vec<u64> {
+        if self.selected.contains(&id) {
+            self.selected.iter().copied().collect()
+        } else {
+            vec![id]
+        }
+    }
+
+    /// Ids without the protected parts.
+    fn unprotected(&self, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
+        ids.into_iter()
+            .filter(|i| !self.protected.contains(i))
+            .collect()
+    }
+
+    fn remove_ids(&mut self, ids: Vec<u64>, ctx: &egui::Context) {
+        let ids = self.unprotected(ids);
+        if ids.is_empty() {
+            self.status = Some((
+                false,
+                "Nothing to remove (protected parts are kept).".into(),
+            ));
+            return;
+        }
+        let fasts = self.fastener_ids();
+        let fill: Vec<u64> = if self.fill_holes {
+            ids.iter().copied().filter(|i| fasts.contains(i)).collect()
+        } else {
+            Vec::new()
+        };
+        let label = format!("remove {} parts", ids.len());
+        for i in &ids {
+            self.selected.remove(i);
+        }
+        self.start(
+            Op::Remove {
+                ids,
+                fill,
+                max_hole: self.max_hole,
+            },
+            &label,
+            ctx,
+        );
+    }
+
+    fn simplify_opts(&self) -> DefeatureOptionsLite {
+        let pick = |o: (bool, f64)| o.0.then_some(o.1);
+        DefeatureOptionsLite {
+            hole: pick(self.s_hole),
+            boss: pick(self.s_boss),
+            fillet: pick(self.s_fillet),
+            chamfer: pick(self.s_chamfer),
+        }
+    }
+
+    /// Carry out a right-click menu choice on part `id`.
+    fn apply_menu(&mut self, id: u64, a: MenuAction, ctx: &egui::Context) {
+        let Some(cur) = &self.cur else { return };
+        let part = cur.scan.all_parts.iter().find(|p| p.id == id).cloned();
+        match a {
+            MenuAction::SelectOnly => {
+                self.selected.clear();
+                self.selected.insert(id);
+            }
+            MenuAction::AddToSelection => {
+                self.selected.insert(id);
+            }
+            MenuAction::SelectIdentical | MenuAction::RemoveIdentical => {
+                let Some(p) = part else { return };
+                let same = |q: &fasteners::PartInfo| -> bool {
+                    !q.assembly
+                        && match (p.size_mm, q.size_mm) {
+                            (Some(a), Some(b)) => {
+                                (0..3).all(|k| (a[k] - b[k]).abs() <= 0.01 * a[k].max(0.1))
+                            }
+                            _ => q.name == p.name,
+                        }
+                };
+                let ids: Vec<u64> = cur
+                    .scan
+                    .all_parts
+                    .iter()
+                    .filter(|q| same(q))
+                    .map(|q| q.id)
+                    .collect();
+                if a == MenuAction::SelectIdentical {
+                    self.selected.extend(ids);
+                } else {
+                    self.remove_ids(ids, ctx);
+                }
+            }
+            MenuAction::SelectGroup => {
+                let Some(p) = part else { return };
+                let ids: Vec<u64> = cur
+                    .scan
+                    .all_parts
+                    .iter()
+                    .filter(|q| q.parent == p.parent && !q.assembly)
+                    .map(|q| q.id)
+                    .collect();
+                self.selected.extend(ids);
+            }
+            MenuAction::Hide => {
+                let t = self.targets(id);
+                self.hidden.extend(t);
+            }
+            MenuAction::Isolate => {
+                let keep: HashSet<u64> = self.targets(id).into_iter().collect();
+                self.hidden = cur
+                    .scan
+                    .all_parts
+                    .iter()
+                    .map(|p| p.id)
+                    .filter(|i| !keep.contains(i))
+                    .collect();
+            }
+            MenuAction::ShowAll => self.hidden.clear(),
+            MenuAction::ToggleProtect => {
+                let t = self.targets(id);
+                if self.protected.contains(&id) {
+                    for i in t {
+                        self.protected.remove(&i);
+                    }
+                } else {
+                    self.protected.extend(t);
+                }
+            }
+            MenuAction::Remove => {
+                let t = self.targets(id);
+                self.remove_ids(t, ctx);
+            }
+            MenuAction::CloseHoles | MenuAction::Simplify => {
+                let ids = self.unprotected(self.targets(id));
+                if ids.is_empty() {
+                    return;
+                }
+                let mut opts = self.simplify_opts();
+                if a == MenuAction::CloseHoles {
+                    opts = DefeatureOptionsLite {
+                        hole: Some(if self.s_hole.0 {
+                            self.s_hole.1
+                        } else {
+                            self.max_hole
+                        }),
+                        boss: None,
+                        fillet: None,
+                        chamfer: None,
+                    };
+                }
+                let label = if a == MenuAction::CloseHoles {
+                    "close holes"
+                } else {
+                    "simplify"
+                };
+                self.start(
+                    Op::Simplify {
+                        ids,
+                        opts,
+                        max_volume_change: self.s_max_dv / 100.0,
+                    },
+                    label,
+                    ctx,
+                );
+            }
+            MenuAction::ToBox => {
+                let ids = self.unprotected(self.targets(id));
+                if !ids.is_empty() {
+                    self.start(Op::Boxes(ids), "replace by boxes", ctx);
+                }
+            }
+            MenuAction::ZoomTo => {
+                let names: HashSet<String> = self
+                    .targets(id)
+                    .iter()
+                    .filter_map(|i| {
+                        cur.scan
+                            .all_parts
+                            .iter()
+                            .find(|p| p.id == *i)
+                            .map(|p| p.name.clone())
+                    })
+                    .collect();
+                let mut lo = [f32::INFINITY; 3];
+                let mut hi = [f32::NEG_INFINITY; 3];
+                for b in cur.model.bodies.iter().filter(|b| names.contains(&b.name)) {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(b.min[k] as f32);
+                        hi[k] = hi[k].max(b.max[k] as f32);
+                    }
+                }
+                if lo[0].is_finite() {
+                    self.zoom_to = Some((lo, hi));
+                }
+            }
+        }
     }
 
     fn toggle(&mut self, id: u64, additive: bool) {
@@ -469,6 +863,15 @@ impl StepEditor {
             if let Some((_, what)) = &self.job {
                 ui.spinner();
                 ui.label(what);
+                let (f, w) = self.prog.lock().map(|p| p.clone()).unwrap_or_default();
+                if !w.is_empty() {
+                    ui.add(
+                        egui::ProgressBar::new(f)
+                            .desired_width(160.0)
+                            .show_percentage(),
+                    );
+                    ui.label(RichText::new(w).small().weak());
+                }
             }
         });
         if let Some((ok, msg)) = &self.status {
@@ -520,6 +923,18 @@ impl StepEditor {
     }
 
     fn parts_panel(&mut self, ui: &mut Ui) {
+        // menu information for every part (cheap; the menu needs it while
+        // the list borrows the scan)
+        let ids: Vec<u64> = self
+            .cur
+            .as_ref()
+            .map(|c| c.scan.all_parts.iter().map(|p| p.id).collect())
+            .unwrap_or_default();
+        let menu_infos: HashMap<u64, MenuInfo> = ids
+            .into_iter()
+            .filter_map(|i| self.menu_info(i).map(|m| (i, m)))
+            .collect();
+        let mut menu_pick: Option<(u64, MenuAction)> = None;
         let Some(cur) = self.cur.take() else { return };
         ui.horizontal(|ui| {
             ui.selectable_value(
@@ -595,6 +1010,20 @@ impl StepEditor {
                             if r.clicked() {
                                 self.toggle(p.id, ctrl);
                             }
+                            if let Some(m) = menu_infos.get(&p.id) {
+                                r.context_menu(|ui| {
+                                    if let Some(a) = part_menu(ui, m) {
+                                        menu_pick = Some((p.id, a));
+                                    }
+                                });
+                            }
+                            if self.protected.contains(&p.id) {
+                                ui.label(
+                                    RichText::new("protected")
+                                        .small()
+                                        .color(Color32::from_rgb(120, 200, 120)),
+                                );
+                            }
                             ui.label(RichText::new(format!("×{}", p.instances)).weak().small());
                         });
                     }
@@ -624,6 +1053,13 @@ impl StepEditor {
                             if r.clicked() {
                                 self.toggle(c.id, true);
                             }
+                            if let Some(m) = menu_infos.get(&c.id) {
+                                r.context_menu(|ui| {
+                                    if let Some(a) = part_menu(ui, m) {
+                                        menu_pick = Some((c.id, a));
+                                    }
+                                });
+                            }
                             if c.suggested {
                                 ui.label(RichText::new("suggested").small().weak());
                             }
@@ -635,6 +1071,10 @@ impl StepEditor {
                 }
             });
         self.cur = Some(cur);
+        if let Some((id, a)) = menu_pick {
+            let ctx = ui.ctx().clone();
+            self.apply_menu(id, a, &ctx);
+        }
     }
 
     fn ops_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -677,6 +1117,56 @@ impl StepEditor {
                     .speed(0.1)
                     .suffix(" mm"),
             );
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Volume below").clicked() {
+                if let Some(c) = &self.cur {
+                    let lim = self.min_volume;
+                    let mut vol: HashMap<&str, f64> = HashMap::new();
+                    for b in c.model.bodies.iter().filter(|b| !b.bbox_only) {
+                        vol.entry(b.name.as_str()).or_insert(b.volume().abs());
+                    }
+                    self.selected.extend(
+                        c.scan
+                            .all_parts
+                            .iter()
+                            .filter(|p| {
+                                !p.assembly && vol.get(p.name.as_str()).is_some_and(|v| *v < lim)
+                            })
+                            .map(|p| p.id),
+                    );
+                }
+            }
+            ui.add(
+                egui::DragValue::new(&mut self.min_volume)
+                    .range(0.0..=1e9)
+                    .speed(1.0)
+                    .suffix(" mm³"),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Matching the filter")
+                .on_hover_text("Select every part whose name contains the filter text")
+                .clicked()
+            {
+                if let Some(c) = &self.cur {
+                    let f = self.filter.to_lowercase();
+                    if !f.is_empty() {
+                        self.selected.extend(
+                            c.scan
+                                .all_parts
+                                .iter()
+                                .filter(|p| p.name.to_lowercase().contains(&f))
+                                .map(|p| p.id),
+                        );
+                    }
+                }
+            }
+            if ui.button("Hidden ones").clicked() {
+                let h = self.hidden.clone();
+                self.selected.extend(h);
+            }
         });
         ui.horizontal_wrapped(|ui| {
             if ui.button("Invert").clicked() {
@@ -743,24 +1233,8 @@ impl StepEditor {
             )
             .clicked()
         {
-            let fasts = self.fastener_ids();
             let ids: Vec<u64> = self.selected.iter().copied().collect();
-            let fill: Vec<u64> = if self.fill_holes {
-                ids.iter().copied().filter(|i| fasts.contains(i)).collect()
-            } else {
-                Vec::new()
-            };
-            let label = format!("remove {} parts", ids.len());
-            self.start(
-                Op::Remove {
-                    ids,
-                    fill,
-                    max_hole: self.max_hole,
-                },
-                &label,
-                ctx,
-            );
-            self.selected.clear();
+            self.remove_ids(ids, ctx);
         }
 
         ui.separator();
@@ -821,13 +1295,7 @@ impl StepEditor {
             .on_hover_text("Can take a few minutes on a large assembly")
             .clicked()
         {
-            let pick = |o: (bool, f64)| o.0.then_some(o.1);
-            let opts = DefeatureOptionsLite {
-                hole: pick(self.s_hole),
-                boss: pick(self.s_boss),
-                fillet: pick(self.s_fillet),
-                chamfer: pick(self.s_chamfer),
-            };
+            let opts = self.simplify_opts();
             let ids: Vec<u64> = if self.s_selected_only {
                 self.selected.iter().copied().collect()
             } else if self.s_min_size > 0.0 {
@@ -843,10 +1311,26 @@ impl StepEditor {
                             .collect()
                     })
                     .unwrap_or_default()
+            } else if !self.protected.is_empty() {
+                // every part but the protected ones
+                self.cur
+                    .as_ref()
+                    .map(|c| {
+                        c.scan
+                            .all_parts
+                            .iter()
+                            .filter(|p| !p.assembly)
+                            .map(|p| p.id)
+                            .collect()
+                    })
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
-            if ids.is_empty() && (self.s_selected_only || self.s_min_size > 0.0) {
+            let scoped =
+                self.s_selected_only || self.s_min_size > 0.0 || !self.protected.is_empty();
+            let ids = self.unprotected(ids);
+            if ids.is_empty() && scoped {
                 self.status = Some((false, "No part in the chosen scope.".into()));
                 return;
             }
@@ -870,8 +1354,10 @@ impl StepEditor {
             )
             .clicked()
         {
-            let ids: Vec<u64> = self.selected.iter().copied().collect();
-            self.start(Op::Boxes(ids), "replace by boxes", ctx);
+            let ids = self.unprotected(self.selected.iter().copied());
+            if !ids.is_empty() {
+                self.start(Op::Boxes(ids), "replace by boxes", ctx);
+            }
         }
 
         if !self.report.is_empty() {
@@ -912,8 +1398,17 @@ impl StepEditor {
             if ui.small_button("Fit").clicked() {
                 self.vp.needs_fit = true;
             }
+            for (c, l) in [
+                (Color32::from_rgb(255, 160, 40), "selected"),
+                (Color32::from_rgb(90, 150, 255), "fastener"),
+                (Color32::from_rgb(110, 200, 120), "protected"),
+                (Color32::from_rgb(175, 140, 235), "modified"),
+            ] {
+                ui.colored_label(c, "■");
+                ui.label(RichText::new(l).small());
+            }
             ui.label(
-                RichText::new("drag: rotate · right-drag: pan · wheel: zoom · click: select · Ctrl+click: add")
+                RichText::new("drag: rotate · right-drag: pan · wheel: zoom · click: select · Ctrl+click: add · right-click: menu")
                     .small()
                     .weak(),
             );
@@ -934,10 +1429,10 @@ impl StepEditor {
         } else {
             HashSet::new()
         };
-        let names: Vec<&str> = self
+        let names: Vec<String> = self
             .cur
             .as_ref()
-            .map(|c| c.model.bodies.iter().map(|b| b.name.as_str()).collect())
+            .map(|c| c.model.bodies.iter().map(|b| b.name.clone()).collect())
             .unwrap_or_default();
         let color = |bi: u32| -> Option<Color32> {
             let part = self.body_part.get(bi as usize).copied().flatten();
@@ -947,10 +1442,21 @@ impl StepEditor {
             if part.is_some_and(|p| self.selected.contains(&p)) {
                 return Some(Color32::from_rgb(255, 160, 40));
             }
+            if part.is_some_and(|p| self.protected.contains(&p)) {
+                return Some(Color32::from_rgb(110, 200, 120));
+            }
             if part.is_some_and(|p| fasts.contains(&p)) {
                 return Some(Color32::from_rgb(90, 150, 255));
             }
-            Some(name_color(names.get(bi as usize).copied().unwrap_or("")))
+            if names
+                .get(bi as usize)
+                .is_some_and(|n| self.modified.contains(n))
+            {
+                return Some(Color32::from_rgb(175, 140, 235));
+            }
+            Some(name_color(
+                names.get(bi as usize).map(String::as_str).unwrap_or(""),
+            ))
         };
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.tris.len().hash(&mut h);
@@ -964,6 +1470,12 @@ impl StepEditor {
         v.sort_unstable();
         v.hash(&mut h);
         self.show_fasteners.hash(&mut h);
+        let mut v: Vec<u64> = self.protected.iter().copied().collect();
+        v.sort_unstable();
+        v.hash(&mut h);
+        let mut v: Vec<&String> = self.modified.iter().collect();
+        v.sort_unstable();
+        v.hash(&mut h);
         let bg = if ui.visuals().dark_mode {
             Color32::from_rgb(30, 33, 38)
         } else {
@@ -978,11 +1490,59 @@ impl StepEditor {
             h.finish(),
             bg,
         );
+        if let Some(z) = self.zoom_to.take() {
+            self.vp.cam.fit(z.0, z.1, frame.rect);
+        }
+        // right-click: remember the part under the pointer for the menu
+        if frame.response.secondary_clicked() {
+            self.menu_part = frame
+                .response
+                .interact_pointer_pos()
+                .and_then(|p| self.vp.pick_opaque(frame.rect, p))
+                .and_then(|bi| self.body_part.get(bi).copied().flatten());
+        }
+        let info = self.menu_part.and_then(|id| self.menu_info(id));
+        let mut pick: Option<(u64, MenuAction)> = None;
+        let mut empty_pick: Option<u8> = None;
+        frame.response.context_menu(|ui| match &info {
+            Some(m) => {
+                if let Some(a) = part_menu(ui, m) {
+                    pick = Some((m.id, a));
+                }
+            }
+            None => {
+                if ui.button("Show all").clicked() {
+                    empty_pick = Some(0);
+                    ui.close();
+                }
+                if ui.button("Clear selection").clicked() {
+                    empty_pick = Some(1);
+                    ui.close();
+                }
+                if ui.button("Fit view").clicked() {
+                    empty_pick = Some(2);
+                    ui.close();
+                }
+            }
+        });
+        match empty_pick {
+            Some(0) => self.hidden.clear(),
+            Some(1) => self.selected.clear(),
+            Some(2) => self.vp.needs_fit = true,
+            _ => {}
+        }
+        if let Some((id, a)) = pick {
+            let ctx = ui.ctx().clone();
+            self.apply_menu(id, a, &ctx);
+        }
         // hover name and click selection
         if let Some(p) = frame.response.hover_pos() {
             if let Some(bi) = self.vp.pick_opaque(frame.rect, p) {
                 if let Some(name) = names.get(bi) {
-                    frame.response.clone().on_hover_text_at_pointer(*name);
+                    frame
+                        .response
+                        .clone()
+                        .on_hover_text_at_pointer(name.as_str());
                 }
                 if frame.response.clicked() {
                     let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.shift);

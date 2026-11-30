@@ -155,6 +155,7 @@ struct Loaded {
 }
 
 fn load(text: &str) -> Result<Loaded, String> {
+    progress(0.0, "reading the assembly (OpenCascade)");
     let mut k = occt::kernel()?;
     let doc = k.xcaf_import_step(text).map_err(e)?;
     let mut inst: Vec<Instance> = Vec::new();
@@ -219,6 +220,32 @@ fn sane(
 
 /// Most features tried one by one in a part (each try is a full rebuild).
 const MAX_SINGLE: usize = 40;
+/// Parts with more faces than this are not simplified automatically (one
+/// OpenCascade rebuild of a 30-pin connector can take minutes): replacing
+/// them by their box is the better thermal stand-in.
+pub const MAX_FACES: usize = 1500;
+/// Time after which no more retries are started on a part.
+const PART_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Progress callback: (fraction 0…1, what is being done).
+pub type Progress = std::sync::Arc<dyn Fn(f32, &str) + Send + Sync>;
+
+thread_local! {
+    static PROGRESS: std::cell::RefCell<Option<Progress>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Report progress of the operations of this thread to `p` (None: stop).
+pub fn set_progress(p: Option<Progress>) {
+    PROGRESS.with(|c| *c.borrow_mut() = p);
+}
+
+fn progress(f: f32, what: &str) {
+    PROGRESS.with(|c| {
+        if let Some(p) = &*c.borrow() {
+            p(f.clamp(0.0, 1.0), what);
+        }
+    });
+}
 
 /// Remove feature face groups from a solid: all at once, else kind by kind
 /// (`groups[i].2`), else one by one (faces found again by position, at most
@@ -242,6 +269,7 @@ fn remove_groups(
             _ => None,
         }
     };
+    let t0 = std::time::Instant::now();
     let every: Vec<&(Vec<ShapeHandle>, f64, u8)> = groups.iter().collect();
     if let Some(r) = batch(k, s, &every) {
         return (r, groups.len(), 0);
@@ -253,6 +281,10 @@ fn remove_groups(
     let mut singles: Vec<&(Vec<ShapeHandle>, f64, u8)> = Vec::new();
     for kind in kinds {
         let gs: Vec<&(Vec<ShapeHandle>, f64, u8)> = groups.iter().filter(|g| g.2 == kind).collect();
+        if t0.elapsed() > PART_BUDGET {
+            skipped += gs.len();
+            continue;
+        }
         if gs.len() > 1 {
             if let Some(r) = batch(k, cur, &gs) {
                 cur = r;
@@ -267,6 +299,10 @@ fn remove_groups(
         singles.truncate(MAX_SINGLE);
     }
     for (faces, cap, _) in singles {
+        if t0.elapsed() > PART_BUDGET {
+            skipped += 1;
+            continue;
+        }
         let sig: Vec<(V, f64)> = faces
             .iter()
             .filter_map(|f| {
@@ -374,10 +410,13 @@ pub fn fill_holes(
     };
     let mut out = HashMap::new();
     let mut report = Vec::new();
-    for (lab, name, proto) in definitions(&l) {
+    let defs = definitions(&l);
+    let n = defs.len().max(1);
+    for (i, (lab, name, proto)) in defs.into_iter().enumerate() {
         let Some(boxes) = local.get(&lab).filter(|b| !b.is_empty()) else {
             continue;
         };
+        progress(i as f32 / n as f32, &format!("closing holes: {name}"));
         if removed.contains(&name) {
             continue;
         }
@@ -440,12 +479,29 @@ pub fn simplify(
     let mut l = load(text)?;
     let mut out = HashMap::new();
     let mut report = Vec::new();
-    for (_, name, proto) in definitions(&l) {
-        if only.is_some_and(|o| !o.contains(&name)) {
-            continue;
-        }
+    let defs: Vec<(i32, String, u32)> = definitions(&l)
+        .into_iter()
+        .filter(|d| only.is_none_or(|o| o.contains(&d.1)))
+        .collect();
+    let n = defs.len().max(1);
+    for (i, (_, name, proto)) in defs.into_iter().enumerate() {
         let k = &mut l.k;
         let s = handle(proto);
+        let nfaces = k.get_sub_shapes(s, "face").map(|f| f.len()).unwrap_or(0);
+        progress(
+            i as f32 / n as f32,
+            &format!("simplifying {}/{n}: {name} ({nfaces} faces)", i + 1),
+        );
+        if nfaces > MAX_FACES {
+            report.push(HoleFill {
+                part: name.clone(),
+                note: format!(
+                    "{nfaces} faces: too complex to simplify here, replace it by its box"
+                ),
+                ..Default::default()
+            });
+            continue;
+        }
         let feats = analyse(k, s, opts);
         if feats.is_empty() {
             continue;
@@ -500,6 +556,7 @@ pub fn to_boxes(text: &str, only: &HashSet<String>, unit_mm: f64) -> Result<Out,
         if !only.contains(&name) {
             continue;
         }
+        progress(0.5, &format!("box: {name}"));
         let mut rep = HoleFill {
             part: name.clone(),
             ..Default::default()

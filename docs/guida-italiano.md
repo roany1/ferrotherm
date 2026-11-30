@@ -396,6 +396,17 @@ scheda…) insieme alla forma (lastra di al massimo 3,5 mm), così un coperchio
 chiamato "…_SCHEDA_APU" resta modificabile. Nell'elenco compaiono come
 "(PCB, kept)".
 
+**Menu con il tasto destro.** Cliccando con il tasto destro su un pezzo,
+nella vista 3D o negli elenchi, si apre il suo menu: in alto nome, istanze,
+dimensioni, volume, assieme, tipo di minuteria; poi *Select only this*, *Add
+to selection*, *Select identical parts (same size)*, *Select parts of the
+same assembly*, *Zoom to*, *Hide*, *Show only this*, *Show all*, *Protect*
+(il pezzo non viene mai tolto né modificato, appare verde), *Remove*, *Remove
+all identical parts*, *Close holes*, *Simplify*, *Replace by bounding box*.
+Se il pezzo fa parte della selezione, l'azione vale per tutti i selezionati.
+Colori nella vista: arancione selezionato, blu minuteria proposta, verde
+protetto, viola modificato.
+
 Ogni operazione si può annullare (*Undo* / *Redo*, fino a 10 passi). *Save
 STEP…* scrive un **nuovo** file (l'originale non viene mai toccato) e, se
 spuntato *then import into the thermal model*, lo apre subito nella
